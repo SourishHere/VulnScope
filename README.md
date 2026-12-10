@@ -34,6 +34,7 @@ Assessment Engine (engine/assessment_engine.py)
 
 - **Milestone 1 (Implemented):** Core `Service` and `Finding` models, decorator-based `RuleManager`, scanner-independent `AssessmentEngine`, and initial network exposure rules (`NET-TELNET-001`, `NET-FTP-001`, `NET-SSH-INFO`) with open-state verification.
 - **Milestone 2 (Implemented):** Nmap `-sV` subprocess integration, standard-library XML parser (`xml.etree.ElementTree`), target validation, CLI modes (`--sample`, `--xml`, `--target`), and offline fixture/mock test suites.
+- **Milestone 3.1 (Implemented):** Preserve original CPE identifiers from Nmap XML, safely convert supported CPE 2.2 URI bindings to CPE 2.3 formatted strings, and retain services with missing or unsupported CPE data. Conversion is literal; version strings such as `4.7p1` are not split or reinterpreted.
 
 ---
 
@@ -52,7 +53,8 @@ VulnScope/
 │   └── network_rules.py
 ├── scanner/
 │   ├── __init__.py
-│   └── nmap_scanner.py
+│   ├── nmap_scanner.py
+│   └── cpe.py
 ├── sample_data/
 │   ├── sample_services.json
 │   └── sample_nmap.xml
@@ -63,6 +65,12 @@ VulnScope/
     ├── test_nmap_parser.py
     └── test_nmap_scanner.py
 ```
+
+---
+
+## CPE Handling (M3.1)
+
+Nmap may emit CPE 2.2 URI identifiers such as `cpe:/a:openbsd:openssh:4.7p1`. VulnScope preserves the original value and converts supported identifiers literally to CPE 2.3 formatted strings. It does not infer a separate update value from a version suffix. Malformed or unsupported CPEs are retained as source evidence but are not normalized; services without CPEs remain in the assessment with empty CPE lists. CVE matching is not part of M3.1.
 
 ---
 

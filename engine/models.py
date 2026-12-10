@@ -36,3 +36,5 @@ class Service:
     product: Optional[str] = None
     extrainfo: Optional[str] = None
     raw: dict = field(default_factory=dict)
+    cpes: list[str] = field(default_factory=list)
+    normalized_cpes: list[str] = field(default_factory=list)

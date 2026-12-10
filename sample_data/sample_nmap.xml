@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<nmaprun scanner="nmap" args="nmap -sV -oX - 192.0.2.10" start="1700000000" version="7.94" xmloutputversion="1.05">
+  <host starttime="1700000001" endtime="1700000010">
+    <status state="up" reason="syn-ack"/>
+    <address addr="192.0.2.10" addrtype="ipv4"/>
+    <hostnames>
+      <hostname name="lab-box-1.local" type="PTR"/>
+    </hostnames>
+    <ports>
+      <port protocol="tcp" portid="21">
+        <state state="open" reason="syn-ack"/>
+        <service name="ftp" product="vsftpd" version="2.3.4" conf="10"/>
+      </port>
+      <port protocol="tcp" portid="22">
+        <state state="open" reason="syn-ack"/>
+        <service name="ssh" product="OpenSSH" version="8.9p1" extrainfo="Ubuntu Linux; protocol 2.0" conf="10"/>
+      </port>
+      <port protocol="tcp" portid="23">
+        <state state="closed" reason="reset"/>
+        <service name="telnet" method="table" conf="3"/>
+      </port>
+      <port protocol="tcp" portid="80">
+        <state state="filtered" reason="no-response"/>
+        <service name="http" method="table" conf="3"/>
+      </port>
+      <port protocol="udp" portid="53">
+        <state state="open" reason="udp-response"/>
+        <service name="domain" conf="10"/>
+      </port>
+      <port protocol="tcp" portid="9999">
+        <state state="open" reason="syn-ack"/>
+      </port>
+    </ports>
+  </host>
+  <host starttime="1700000011" endtime="1700000015">
+    <status state="up" reason="echo-reply"/>
+    <address addr="2001:db8::10" addrtype="ipv6"/>
+    <ports>
+      <port protocol="tcp" portid="23">
+        <state state="open" reason="syn-ack"/>
+        <service name="telnet" product="Linux telnetd" conf="10"/>
+      </port>
+    </ports>
+  </host>
+</nmaprun>

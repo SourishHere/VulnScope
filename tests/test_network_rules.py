@@ -32,6 +32,14 @@ class TestNetworkRules(unittest.TestCase):
         findings = self.engine.assess([{"name": "http", "port": 8080}])
         self.assertFalse(any(f.severity in ("High", "Critical") for f in findings))
 
+    def test_closed_and_filtered_services_are_ignored(self):
+        findings = self.engine.assess([
+            {"name": "telnet", "port": 23, "state": "closed"},
+            {"name": "ftp", "port": 21, "state": "filtered"},
+            {"name": "ssh", "port": 22, "state": "closed"},
+        ])
+        self.assertEqual(findings, [])
+
 
 if __name__ == "__main__":
     unittest.main()

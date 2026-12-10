@@ -3,10 +3,14 @@
 from engine.models import Finding, Service
 
 
+def _is_open(svc: Service) -> bool:
+    return bool(svc.state and svc.state.strip().lower() == "open")
+
+
 def register_network_rules(rm):
     @rm.register("NET-TELNET-001")
     def telnet_rule(svc: Service, ctx):
-        if svc.name.lower() == "telnet" or svc.port == 23:
+        if _is_open(svc) and (svc.name.lower() == "telnet" or svc.port == 23):
             return [Finding(
                 title="Insecure Telnet Service Exposure",
                 category="Network Security",
@@ -23,7 +27,7 @@ def register_network_rules(rm):
 
     @rm.register("NET-FTP-001")
     def ftp_rule(svc: Service, ctx):
-        if svc.name.lower() == "ftp" or svc.port == 21:
+        if _is_open(svc) and (svc.name.lower() == "ftp" or svc.port == 21):
             return [Finding(
                 title="FTP Service Exposure",
                 category="Network Security",
@@ -43,7 +47,7 @@ def register_network_rules(rm):
     @rm.register("NET-SSH-INFO")
     def ssh_info_rule(svc: Service, ctx):
         # Normal service exposure is NOT a vulnerability - record it as Info.
-        if svc.name.lower() == "ssh" or svc.port == 22:
+        if _is_open(svc) and (svc.name.lower() == "ssh" or svc.port == 22):
             return [Finding(
                 title="SSH Service Detected",
                 category="Service Inventory",

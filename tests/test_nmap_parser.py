@@ -114,6 +114,24 @@ class TestNmapParser(unittest.TestCase):
             with self.assertRaises(NmapParseError):
                 parse_nmap_xml(bad_xml)
 
+    def test_extracts_original_and_normalized_cpes(self):
+        xml_data = """<nmaprun><host><address addr="192.0.2.20" addrtype="ipv4"/>
+        <ports><port protocol="tcp" portid="22"><state state="open"/>
+        <service name="ssh" product="OpenSSH" version="4.7p1">
+        <cpe>cpe:/a:openbsd:openssh:4.7p1</cpe></service></port></ports></host></nmaprun>"""
+        service = parse_nmap_xml(xml_data)[0]
+        self.assertEqual(service.cpes, ["cpe:/a:openbsd:openssh:4.7p1"])
+        self.assertEqual(service.normalized_cpes, ["cpe:2.3:a:openbsd:openssh:4.7p1:*:*:*:*:*:*:*"])
+        self.assertEqual(service.version, "4.7p1")
+
+    def test_missing_cpe_does_not_drop_service(self):
+        xml_data = """<nmaprun><host><address addr="192.0.2.21" addrtype="ipv4"/>
+        <ports><port protocol="tcp" portid="3306"><state state="open"/>
+        <service name="mysql"/></port></ports></host></nmaprun>"""
+        service = parse_nmap_xml(xml_data)[0]
+        self.assertEqual(service.cpes, [])
+        self.assertEqual(service.normalized_cpes, [])
+        self.assertEqual(service.name, "mysql")
     def test_parsed_services_integrate_with_assessment_engine(self):
         xml_data = SAMPLE_XML_PATH.read_text(encoding="utf-8")
         services = parse_nmap_xml(xml_data)

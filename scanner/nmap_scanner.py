@@ -13,6 +13,7 @@ import xml.etree.ElementTree as ET
 from typing import Optional
 
 from engine.models import Service
+from scanner.cpe import normalize_cpe
 
 DEFAULT_TIMEOUT = 120
 
@@ -158,7 +159,20 @@ def parse_nmap_xml(xml_data: str) -> list[Service]:
                 version = None
                 extrainfo = None
 
+            cpes = []
+            normalized_cpes = []
+            if svc_elem is not None:
+                for cpe_elem in svc_elem.findall("cpe"):
+                    cpe_value = (cpe_elem.text or "").strip()
+                    if cpe_value and cpe_value not in cpes:
+                        cpes.append(cpe_value)
+                        normalized = normalize_cpe(cpe_value)
+                        if normalized is not None:
+                            normalized_cpes.append(normalized)
+
             raw: dict = {"host": host_ip, "protocol": protocol}
+            if cpes:
+                raw["cpes"] = list(cpes)
             if addr_type:
                 raw["addrtype"] = addr_type
             if hostnames:
@@ -180,6 +194,8 @@ def parse_nmap_xml(xml_data: str) -> list[Service]:
                     product=product,
                     extrainfo=extrainfo,
                     raw=raw,
+                    cpes=cpes,
+                    normalized_cpes=normalized_cpes,
                 )
             )
 

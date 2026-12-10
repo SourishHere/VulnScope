@@ -1,0 +1,6 @@
+[
+  {"name": "ssh",    "port": 22, "version": "OpenSSH 7.6p1"},
+  {"name": "telnet", "port": 23},
+  {"name": "ftp",    "port": 21, "version": "vsftpd 2.3.4"},
+  {"name": "http",   "port": 80, "version": "Apache httpd 2.4.29"}
+]

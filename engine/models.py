@@ -1,0 +1,38 @@
+"""Core data structures for VulnScope findings."""
+
+from dataclasses import dataclass, field, asdict
+from typing import Optional
+
+
+SEVERITY_ORDER = {"Critical": 4, "High": 3, "Medium": 2, "Low": 1, "Info": 0}
+CONFIDENCE_ORDER = {"High": 2, "Medium": 1, "Low": 0}
+
+
+@dataclass
+class Finding:
+    title: str
+    category: str
+    severity: str            # Critical / High / Medium / Low / Info
+    confidence: str          # High / Medium / Low
+    port: Optional[int]
+    evidence: str
+    description: str
+    recommendation: str
+    cve: Optional[str] = None
+    rule_id: str = ""
+    needs_manual_verification: bool = False
+
+    def to_dict(self):
+        return asdict(self)
+
+
+@dataclass
+class Service:
+    """Normalised service record produced by the data collection layer."""
+    name: str
+    port: int
+    state: str = "open"
+    version: Optional[str] = None
+    product: Optional[str] = None
+    extrainfo: Optional[str] = None
+    raw: dict = field(default_factory=dict)

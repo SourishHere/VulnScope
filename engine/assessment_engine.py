@@ -1,0 +1,23 @@
+"""Assessment engine - independent of Flask, CLI, or any scanner."""
+
+from engine.rule_manager import RuleManager
+from engine.models import Service
+from rules.network_rules import register_network_rules
+
+
+class AssessmentEngine:
+    def __init__(self, rule_manager=None):
+        self.rm = rule_manager or RuleManager()
+        register_network_rules(self.rm)
+
+    def assess(self, raw_services, context=None):
+        services = [
+            s if isinstance(s, Service) else Service(**s) for s in raw_services
+        ]
+        return self.rm.evaluate(services, context)
+
+    def summary(self, findings):
+        counts = {"Critical": 0, "High": 0, "Medium": 0, "Low": 0, "Info": 0}
+        for f in findings:
+            counts[f.severity] = counts.get(f.severity, 0) + 1
+        return counts

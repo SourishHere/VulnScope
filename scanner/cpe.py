@@ -1,10 +1,11 @@
 """CPE 2.2 URI binding helpers used by the Nmap ingestion layer."""
 
 import re
+from typing import Optional
 from urllib.parse import unquote_to_bytes
 
 _BAD_ESCAPE = re.compile(r"%(?![0-9A-Fa-f]{2})")
-_ESCAPE = set(map(chr, [33,34,35,36,37,38,39,40,41,43,44,47,58,59,60,61,62,63,64,91,92,93,94,96,123,124,125,126,42]))
+_ESCAPE = set(map(chr, [33,34,35,36,37,38,39,40,41,43,44,47,58,59,60,61,62,63,64,45,46,91,92,93,94,96,123,124,125,126,42]))
 
 def cpe22_uri_to_cpe23(cpe: str) -> str:
     """Convert a CPE 2.2 URI to CPE 2.3 without guessing version semantics."""
@@ -35,7 +36,7 @@ def cpe22_uri_to_cpe23(cpe: str) -> str:
         result.append("".join(("\\" + ch) if ch in _ESCAPE or ch.isspace() else ch for ch in decoded))
     return "cpe:2.3:" + ":".join(result)
 
-def normalize_cpe(cpe: str) -> str | None:
+def normalize_cpe(cpe: str) -> Optional[str]:
     """Return a CPE 2.3 formatted string, or None when safely unsupported."""
     if cpe.startswith("cpe:2.3:"):
         return cpe

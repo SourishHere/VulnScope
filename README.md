@@ -36,6 +36,7 @@ Assessment Engine (engine/assessment_engine.py)
 - **Milestone 2 (Implemented):** Nmap `-sV` subprocess integration, standard-library XML parser (`xml.etree.ElementTree`), target validation, CLI modes (`--sample`, `--xml`, `--target`), and offline fixture/mock test suites.
 - **Milestone 3.1 (Implemented):** Preserve original CPE identifiers from Nmap XML, safely convert supported CPE 2.2 URI bindings to CPE 2.3 formatted strings, and retain services with missing or unsupported CPE data. Conversion is literal; version strings such as `4.7p1` are not split or reinterpreted.
 - **Milestone 3.2 (Implemented):** CPE- and version-range CVE intelligence (`intel/nvd_client.py`, `intel/cve_matcher.py`, `rules/cve_rules.py`) supporting offline NVD JSON catalogs (`--cve-db`) and opt-in cached NVD API 2.0 lookups (`--nvd-lookup`), with CVSS scoring, host attribution on findings, and explicit manual verification flags for banner/backport uncertainty.
+- **Milestone 4 (Implemented):** Deterministic risk analysis and prioritisation (`risk/risk_analyzer.py`) scoring findings (`0–100`) using CVSS/severity, confidence, manual verification status, host exposure (`local` vs `network`), and evidence quality, plus `--top`, `--exposure`, and `--json-out` CLI options.
 
 ---
 
@@ -57,6 +58,9 @@ VulnScope/
 │   ├── __init__.py
 │   ├── cve_matcher.py
 │   └── nvd_client.py
+├── risk/
+│   ├── __init__.py
+│   └── risk_analyzer.py
 ├── scanner/
 │   ├── __init__.py
 │   ├── nmap_scanner.py
@@ -72,7 +76,8 @@ VulnScope/
     ├── test_cve_matcher.py
     ├── test_network_rules.py
     ├── test_nmap_parser.py
-    └── test_nmap_scanner.py
+    ├── test_nmap_scanner.py
+    └── test_risk_analyzer.py
 ```
 
 ---
@@ -131,6 +136,12 @@ Optional live NVD API 2.0 lookup (cached locally in `.vulnscope_nvd_cache.json`;
 
 ```bash
 python3 main.py --target 127.0.0.1 --authorized --nvd-lookup
+```
+
+Show only the top `N` findings ranked by risk score and export a full JSON report:
+
+```bash
+python3 main.py --xml sample_data/sample_nmap.xml --cve-db sample_data/sample_cves.json --top 5 --json-out report.json
 ```
 
 Optional timeout override (default is `120` seconds):

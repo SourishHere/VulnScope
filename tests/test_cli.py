@@ -1,6 +1,7 @@
 """Unit tests for the main.py CLI (--sample, --xml, --target, --authorized)."""
 
 import io
+import json
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -106,6 +107,33 @@ class TestCLI(unittest.TestCase):
             rc = cli.main(["--xml", str(SAMPLE_XML_PATH), "--cve-db", "missing_cves.json"])
         self.assertEqual(rc, 1)
         self.assertIn("CVE intelligence error", stderr.getvalue())
+
+    def test_top_and_json_out_options(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            report_path = Path(tmpdir) / "report.json"
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                rc = cli.main([
+                    "--xml",
+                    str(SAMPLE_XML_PATH),
+                    "--cve-db",
+                    str(SAMPLE_CVES_PATH),
+                    "--top",
+                    "2",
+                    "--json-out",
+                    str(report_path),
+                ])
+            output = stdout.getvalue()
+            self.assertEqual(rc, 0)
+            self.assertIn("showing top 2 of 5 by risk score", output)
+            self.assertIn("Overall Risk: Critical", output)
+            self.assertTrue(report_path.exists())
+
+            data = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(data["summary"]["total_findings"], 5)
+            self.assertEqual(len(data["findings"]), 5)
+            self.assertEqual(data["findings"][0]["cve"], "CVE-2011-2523")
+            self.assertIn("risk_score", data["findings"][0])
 
 
 if __name__ == "__main__":

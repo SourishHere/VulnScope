@@ -23,6 +23,9 @@ class Finding:
     needs_manual_verification: bool = False
     host: Optional[str] = None
     cvss_score: Optional[float] = None
+    risk_score: Optional[float] = None
+    priority: Optional[str] = None
+    risk_factors: dict = field(default_factory=dict)
 
     def to_dict(self):
         return asdict(self)

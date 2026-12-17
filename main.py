@@ -44,18 +44,63 @@ def _format_service_line(svc: Service) -> str:
     return f"  - {endpoint} [{svc.state}] {name}{suffix}"
 
 
+def _write_json_report(
+    output_path: Path,
+    target_label: str,
+    services: list[Service],
+    findings: list,
+    severity_counts: dict,
+    risk_meta: dict,
+) -> None:
+    payload = {
+        "target": target_label,
+        "services": [
+            {
+                "name": s.name,
+                "port": s.port,
+                "state": s.state,
+                "product": s.product,
+                "version": s.version,
+                "extrainfo": s.extrainfo,
+                "host": s.raw.get("host") if isinstance(s.raw, dict) else None,
+                "protocol": s.raw.get("protocol") if isinstance(s.raw, dict) else None,
+                "cpes": s.cpes,
+                "normalized_cpes": s.normalized_cpes,
+            }
+            for s in services
+        ],
+        "summary": {
+            "severity_counts": severity_counts,
+            "risk": risk_meta,
+            "total_findings": len(findings),
+        },
+        "findings": [f.to_dict() for f in findings],
+    }
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
 def _print_assessment(
     target_label: str,
     services: list[Service],
     engine: AssessmentEngine,
     context: Optional[dict] = None,
+    top: Optional[int] = None,
+    json_out: Optional[str] = None,
 ) -> None:
     ctx = context if context is not None else {}
     findings = engine.assess(services, context=ctx)
     counts = engine.summary(findings)
+    risk_meta = engine.risk_summary(findings)
+
+    displayed = findings[:top] if (top is not None and top >= 0) else findings
 
     print("\n===== VULNSCOPE ASSESSMENT =====")
     print(f"Target: {target_label}")
+    print(
+        f"Overall Risk: {risk_meta['overall_risk']} "
+        f"(highest score: {risk_meta['highest_score']}/100)"
+    )
 
     print(f"\nDiscovered services ({len(services)}):")
     if not services:
@@ -64,14 +109,20 @@ def _print_assessment(
         for svc in services:
             print(_format_service_line(svc))
 
-    print("\nFindings:")
-    if not findings:
+    heading = "\nFindings:"
+    if top is not None and len(findings) > len(displayed):
+        heading = f"\nFindings (showing top {len(displayed)} of {len(findings)} by risk score):"
+    print(heading)
+
+    if not displayed:
         print("  (no findings)")
     else:
-        for f in findings:
+        for f in displayed:
             print(f"\n[{f.severity}] {f.title} (rule {f.rule_id})")
             if f.host:
                 print(f"  Host       : {f.host}")
+            if f.risk_score is not None and f.priority:
+                print(f"  Risk       : {f.risk_score}/100 [{f.priority}]")
             print(f"  Confidence : {f.confidence}")
             print(f"  Port       : {f.port}")
             if f.cve:
@@ -87,7 +138,24 @@ def _print_assessment(
         f"\nSummary: {counts['Critical']} Critical, {counts['High']} High, "
         f"{counts['Medium']} Medium, {counts['Low']} Low, {counts['Info']} Info"
     )
+    print(
+        "Actionability: "
+        f"{risk_meta['confirmed_actionable']} confirmed actionable, "
+        f"{risk_meta['needs_verification']} requiring verification, "
+        f"{risk_meta['informational']} informational"
+    )
     print(f"Total findings: {len(findings)}")
+
+    if json_out:
+        _write_json_report(
+            Path(json_out),
+            target_label,
+            services,
+            findings,
+            counts,
+            risk_meta,
+        )
+        print(f"Saved JSON report to: {json_out}")
 
     for err in ctx.get("nvd_errors", []):
         print(f"Warning (NVD lookup): {err}", file=sys.stderr)
@@ -145,21 +213,49 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="FILE",
         help="Local cache file used with --nvd-lookup.",
     )
+    parser.add_argument(
+        "--exposure",
+        choices=("auto", "local", "network"),
+        default="auto",
+        help="Target exposure context for risk scoring (default: auto).",
+    )
+    parser.add_argument(
+        "--top",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Show only the top N findings ranked by risk score.",
+    )
+    parser.add_argument(
+        "--json-out",
+        type=str,
+        default=None,
+        metavar="FILE",
+        help="Write the full prioritised assessment report to a JSON file.",
+    )
     return parser
 
 
 def _build_assessment_context(args: argparse.Namespace) -> dict:
+    ctx: dict = {}
+    if args.exposure in ("local", "network"):
+        ctx["exposure"] = args.exposure
     if not args.cve_db and not args.nvd_lookup:
-        return {}
+        return ctx
 
     records = load_cve_catalog(args.cve_db) if args.cve_db else []
     nvd_client = NVDClient(cache_path=args.nvd_cache) if args.nvd_lookup else None
-    return {"cve_matcher": CVEMatcher(records=records, nvd_client=nvd_client)}
+    ctx["cve_matcher"] = CVEMatcher(records=records, nvd_client=nvd_client)
+    return ctx
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.top is not None and args.top < 0:
+        print("Error: --top must be 0 or greater.", file=sys.stderr)
+        return 1
 
     try:
         context = _build_assessment_context(args)
@@ -179,7 +275,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         except (UnicodeDecodeError, NmapError) as exc:
             print(f"Error parsing Nmap XML '{xml_path}': {exc}", file=sys.stderr)
             return 1
-        _print_assessment(str(xml_path), services, engine, context=context)
+        _print_assessment(
+            str(xml_path),
+            services,
+            engine,
+            context=context,
+            top=args.top,
+            json_out=args.json_out,
+        )
         return 0
 
     if args.target is not None:
@@ -196,11 +299,25 @@ def main(argv: Optional[list[str]] = None) -> int:
         except NmapError as exc:
             print(f"Scan error for target '{target_label}': {exc}", file=sys.stderr)
             return 1
-        _print_assessment(target_label, services, engine, context=context)
+        _print_assessment(
+            target_label,
+            services,
+            engine,
+            context=context,
+            top=args.top,
+            json_out=args.json_out,
+        )
         return 0
 
     services = _load_sample_services()
-    _print_assessment(str(SAMPLE_SERVICES_PATH), services, engine, context=context)
+    _print_assessment(
+        str(SAMPLE_SERVICES_PATH),
+        services,
+        engine,
+        context=context,
+        top=args.top,
+        json_out=args.json_out,
+    )
     return 0
 
 

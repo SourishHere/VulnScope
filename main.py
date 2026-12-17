@@ -10,6 +10,8 @@ from typing import Optional
 
 from engine.assessment_engine import AssessmentEngine
 from engine.models import Service
+from intel.cve_matcher import CVEMatcher
+from intel.nvd_client import NVDClient, NVDError, load_cve_catalog
 from scanner.nmap_scanner import (
     DEFAULT_TIMEOUT,
     NmapError,
@@ -18,6 +20,7 @@ from scanner.nmap_scanner import (
 )
 
 SAMPLE_SERVICES_PATH = Path(__file__).resolve().parent / "sample_data" / "sample_services.json"
+DEFAULT_NVD_CACHE_PATH = Path(__file__).resolve().parent / ".vulnscope_nvd_cache.json"
 
 
 def _load_sample_services(path: Path = SAMPLE_SERVICES_PATH) -> list[Service]:
@@ -41,8 +44,14 @@ def _format_service_line(svc: Service) -> str:
     return f"  - {endpoint} [{svc.state}] {name}{suffix}"
 
 
-def _print_assessment(target_label: str, services: list[Service], engine: AssessmentEngine) -> None:
-    findings = engine.assess(services)
+def _print_assessment(
+    target_label: str,
+    services: list[Service],
+    engine: AssessmentEngine,
+    context: Optional[dict] = None,
+) -> None:
+    ctx = context if context is not None else {}
+    findings = engine.assess(services, context=ctx)
     counts = engine.summary(findings)
 
     print("\n===== VULNSCOPE ASSESSMENT =====")
@@ -61,8 +70,14 @@ def _print_assessment(target_label: str, services: list[Service], engine: Assess
     else:
         for f in findings:
             print(f"\n[{f.severity}] {f.title} (rule {f.rule_id})")
+            if f.host:
+                print(f"  Host       : {f.host}")
             print(f"  Confidence : {f.confidence}")
             print(f"  Port       : {f.port}")
+            if f.cve:
+                print(f"  CVE        : {f.cve}")
+            if f.cvss_score is not None:
+                print(f"  CVSS       : {f.cvss_score}")
             print(f"  Evidence   : {f.evidence}")
             if f.needs_manual_verification:
                 print("  Note       : requires manual verification")
@@ -73,6 +88,9 @@ def _print_assessment(target_label: str, services: list[Service], engine: Assess
         f"{counts['Medium']} Medium, {counts['Low']} Low, {counts['Info']} Info"
     )
     print(f"Total findings: {len(findings)}")
+
+    for err in ctx.get("nvd_errors", []):
+        print(f"Warning (NVD lookup): {err}", file=sys.stderr)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -109,12 +127,45 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_TIMEOUT,
         help=f"Nmap scan timeout in seconds (default: {DEFAULT_TIMEOUT}).",
     )
+    parser.add_argument(
+        "--cve-db",
+        type=str,
+        metavar="FILE",
+        help="Optional local NVD/CVE JSON file for offline CPE-based CVE matching.",
+    )
+    parser.add_argument(
+        "--nvd-lookup",
+        action="store_true",
+        help="Query the NVD API 2.0 for discovered CPEs (caches results locally).",
+    )
+    parser.add_argument(
+        "--nvd-cache",
+        type=str,
+        default=str(DEFAULT_NVD_CACHE_PATH),
+        metavar="FILE",
+        help="Local cache file used with --nvd-lookup.",
+    )
     return parser
+
+
+def _build_assessment_context(args: argparse.Namespace) -> dict:
+    if not args.cve_db and not args.nvd_lookup:
+        return {}
+
+    records = load_cve_catalog(args.cve_db) if args.cve_db else []
+    nvd_client = NVDClient(cache_path=args.nvd_cache) if args.nvd_lookup else None
+    return {"cve_matcher": CVEMatcher(records=records, nvd_client=nvd_client)}
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    try:
+        context = _build_assessment_context(args)
+    except NVDError as exc:
+        print(f"CVE intelligence error: {exc}", file=sys.stderr)
+        return 1
 
     engine = AssessmentEngine()
 
@@ -128,7 +179,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         except (UnicodeDecodeError, NmapError) as exc:
             print(f"Error parsing Nmap XML '{xml_path}': {exc}", file=sys.stderr)
             return 1
-        _print_assessment(str(xml_path), services, engine)
+        _print_assessment(str(xml_path), services, engine, context=context)
         return 0
 
     if args.target is not None:
@@ -145,11 +196,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         except NmapError as exc:
             print(f"Scan error for target '{target_label}': {exc}", file=sys.stderr)
             return 1
-        _print_assessment(target_label, services, engine)
+        _print_assessment(target_label, services, engine, context=context)
         return 0
 
     services = _load_sample_services()
-    _print_assessment(str(SAMPLE_SERVICES_PATH), services, engine)
+    _print_assessment(str(SAMPLE_SERVICES_PATH), services, engine, context=context)
     return 0
 
 

@@ -21,6 +21,8 @@ class Finding:
     cve: Optional[str] = None
     rule_id: str = ""
     needs_manual_verification: bool = False
+    host: Optional[str] = None
+    cvss_score: Optional[float] = None
 
     def to_dict(self):
         return asdict(self)

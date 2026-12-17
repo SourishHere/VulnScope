@@ -9,11 +9,15 @@
     <ports>
       <port protocol="tcp" portid="21">
         <state state="open" reason="syn-ack"/>
-        <service name="ftp" product="vsftpd" version="2.3.4" conf="10"/>
+        <service name="ftp" product="vsftpd" version="2.3.4" conf="10">
+          <cpe>cpe:/a:vsftpd_project:vsftpd:2.3.4</cpe>
+        </service>
       </port>
       <port protocol="tcp" portid="22">
         <state state="open" reason="syn-ack"/>
-        <service name="ssh" product="OpenSSH" version="8.9p1" extrainfo="Ubuntu Linux; protocol 2.0" conf="10"/>
+        <service name="ssh" product="OpenSSH" version="8.9p1" extrainfo="Ubuntu Linux; protocol 2.0" conf="10">
+          <cpe>cpe:/a:openbsd:openssh:8.9p1</cpe>
+        </service>
       </port>
       <port protocol="tcp" portid="23">
         <state state="closed" reason="reset"/>

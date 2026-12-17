@@ -35,6 +35,7 @@ Assessment Engine (engine/assessment_engine.py)
 - **Milestone 1 (Implemented):** Core `Service` and `Finding` models, decorator-based `RuleManager`, scanner-independent `AssessmentEngine`, and initial network exposure rules (`NET-TELNET-001`, `NET-FTP-001`, `NET-SSH-INFO`) with open-state verification.
 - **Milestone 2 (Implemented):** Nmap `-sV` subprocess integration, standard-library XML parser (`xml.etree.ElementTree`), target validation, CLI modes (`--sample`, `--xml`, `--target`), and offline fixture/mock test suites.
 - **Milestone 3.1 (Implemented):** Preserve original CPE identifiers from Nmap XML, safely convert supported CPE 2.2 URI bindings to CPE 2.3 formatted strings, and retain services with missing or unsupported CPE data. Conversion is literal; version strings such as `4.7p1` are not split or reinterpreted.
+- **Milestone 3.2 (Implemented):** CPE- and version-range CVE intelligence (`intel/nvd_client.py`, `intel/cve_matcher.py`, `rules/cve_rules.py`) supporting offline NVD JSON catalogs (`--cve-db`) and opt-in cached NVD API 2.0 lookups (`--nvd-lookup`), with CVSS scoring, host attribution on findings, and explicit manual verification flags for banner/backport uncertainty.
 
 ---
 
@@ -50,17 +51,25 @@ VulnScope/
 │   └── assessment_engine.py
 ├── rules/
 │   ├── __init__.py
+│   ├── cve_rules.py
 │   └── network_rules.py
+├── intel/
+│   ├── __init__.py
+│   ├── cve_matcher.py
+│   └── nvd_client.py
 ├── scanner/
 │   ├── __init__.py
 │   ├── nmap_scanner.py
 │   └── cpe.py
 ├── sample_data/
+│   ├── sample_cves.json
 │   ├── sample_services.json
 │   └── sample_nmap.xml
 └── tests/
     ├── __init__.py
     ├── test_cli.py
+    ├── test_cpe.py
+    ├── test_cve_matcher.py
     ├── test_network_rules.py
     ├── test_nmap_parser.py
     └── test_nmap_scanner.py
@@ -68,9 +77,11 @@ VulnScope/
 
 ---
 
-## CPE Handling (M3.1)
+## CPE & CVE Matching (M3.1 – M3.2)
 
-Nmap may emit CPE 2.2 URI identifiers such as `cpe:/a:openbsd:openssh:4.7p1`. VulnScope preserves the original value and converts supported identifiers literally to CPE 2.3 formatted strings. It does not infer a separate update value from a version suffix. Malformed or unsupported CPEs are retained as source evidence but are not normalized; services without CPEs remain in the assessment with empty CPE lists. CVE matching is not part of M3.1.
+- **CPE preservation (M3.1):** Nmap may emit CPE 2.2 URI identifiers such as `cpe:/a:openbsd:openssh:4.7p1`. VulnScope preserves the original value and converts supported identifiers literally to CPE 2.3 formatted strings without inferring separate update fields from version suffixes.
+- **CVE matching (M3.2):** Matches normalized CPE 2.3 identifiers with concrete versions against NVD `cpeMatch` criteria (exact versions and `versionStart*`/`versionEnd*` bounds). Services without concrete versions or CPEs are never matched on service name alone.
+- **Confidence & backports:** Because Nmap service banners often keep upstream version strings even when an OS distribution (e.g., Ubuntu, Debian, RHEL) backports security fixes, CVE findings are flagged with `needs_manual_verification=True` and downgraded to `Medium` confidence for range matches or distribution-tagged banners.
 
 ---
 
@@ -102,12 +113,24 @@ Demonstrates the full XML parser → `Service` → `AssessmentEngine` pipeline o
 python3 main.py --xml sample_data/sample_nmap.xml
 ```
 
+With offline CVE matching using the verified NVD sample catalog:
+
+```bash
+python3 main.py --xml sample_data/sample_nmap.xml --cve-db sample_data/sample_cves.json
+```
+
 ### 3. Live Nmap Scan (Requires Nmap & Explicit Authorisation)
 
 Runs `nmap -sV -oX - <target>` (with `-6` added automatically for IPv6 addresses) and feeds discovered open services into the engine:
 
 ```bash
 python3 main.py --target 127.0.0.1 --authorized
+```
+
+Optional live NVD API 2.0 lookup (cached locally in `.vulnscope_nvd_cache.json`; set `NVD_API_KEY` if you have an NVD API key):
+
+```bash
+python3 main.py --target 127.0.0.1 --authorized --nvd-lookup
 ```
 
 Optional timeout override (default is `120` seconds):

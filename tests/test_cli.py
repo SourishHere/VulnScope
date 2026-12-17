@@ -12,6 +12,7 @@ from engine.models import Service
 from scanner.nmap_scanner import NmapScanError
 
 SAMPLE_XML_PATH = Path(__file__).resolve().parent.parent / "sample_data" / "sample_nmap.xml"
+SAMPLE_CVES_PATH = Path(__file__).resolve().parent.parent / "sample_data" / "sample_cves.json"
 
 
 class TestCLI(unittest.TestCase):
@@ -86,6 +87,25 @@ class TestCLI(unittest.TestCase):
             rc = cli.main(["--target", "127.0.0.1", "--authorized"])
         self.assertEqual(rc, 1)
         self.assertIn("Scan error for target '127.0.0.1'", stderr.getvalue())
+
+    def test_xml_with_cve_db_reports_cve_findings(self):
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            rc = cli.main(["--xml", str(SAMPLE_XML_PATH), "--cve-db", str(SAMPLE_CVES_PATH)])
+        output = stdout.getvalue()
+        self.assertEqual(rc, 0)
+        self.assertIn("CVE-MATCH-001", output)
+        self.assertIn("CVE-2011-2523", output)
+        self.assertIn("CVE-2024-6387", output)
+        self.assertIn("CVSS       : 9.8", output)
+        self.assertIn("Host       : 192.0.2.10", output)
+
+    def test_missing_cve_db_returns_nonzero(self):
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            rc = cli.main(["--xml", str(SAMPLE_XML_PATH), "--cve-db", "missing_cves.json"])
+        self.assertEqual(rc, 1)
+        self.assertIn("CVE intelligence error", stderr.getvalue())
 
 
 if __name__ == "__main__":

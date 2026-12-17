@@ -2,6 +2,7 @@
 
 from engine.rule_manager import RuleManager
 from engine.models import Service
+from rules.cve_rules import register_cve_rules
 from rules.network_rules import register_network_rules
 
 
@@ -9,6 +10,7 @@ class AssessmentEngine:
     def __init__(self, rule_manager=None):
         self.rm = rule_manager or RuleManager()
         register_network_rules(self.rm)
+        register_cve_rules(self.rm)
 
     def assess(self, raw_services, context=None):
         services = [

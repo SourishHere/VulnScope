@@ -7,6 +7,10 @@ def _is_open(svc: Service) -> bool:
     return bool(svc.state and svc.state.strip().lower() == "open")
 
 
+def _service_host(svc: Service):
+    return svc.raw.get("host") if isinstance(svc.raw, dict) else None
+
+
 def register_network_rules(rm):
     @rm.register("NET-TELNET-001")
     def telnet_rule(svc: Service, ctx):
@@ -22,6 +26,7 @@ def register_network_rules(rm):
                             "plaintext, allowing interception on the network path.",
                 recommendation="Disable Telnet and use SSH instead.",
                 cve=None,
+                host=_service_host(svc),
             )]
         return []
 
@@ -41,6 +46,7 @@ def register_network_rules(rm):
                 recommendation="Verify encryption and authentication settings. "
                                "Prefer SFTP or properly configured FTPS.",
                 needs_manual_verification=True,  # confirmed in a later milestone
+                host=_service_host(svc),
             )]
         return []
 
@@ -59,5 +65,6 @@ def register_network_rules(rm):
                             "itself is not a vulnerability. Version-specific "
                             "checks come in the CVE-matching milestone.",
                 recommendation="None required for exposure; keep version patched.",
+                host=_service_host(svc),
             )]
         return []

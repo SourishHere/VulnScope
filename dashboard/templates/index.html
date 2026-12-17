@@ -2,48 +2,99 @@
 {% block title %}Assessments — VulnScope{% endblock %}
 {% block content %}
 <section class="hero">
-  <h1>Assessment History</h1>
-  <p class="muted">Authorised vulnerability assessments stored in SQLite.</p>
+  <h1>Security Assessments</h1>
+  <p class="muted">Overview of authorised assessments stored in SQLite, offline Nmap XML imports, and report exports.</p>
+</section>
+
+{% if error %}
+<section class="alert-error" role="alert">
+  <strong>Upload error:</strong> {{ error }}
+</section>
+{% endif %}
+
+<section class="cards">
+  <div class="card"><div class="label">Assessments</div><div class="value">{{ overview.total_assessments }}</div></div>
+  <div class="card"><div class="label">Peak Risk Score</div><div class="value">{{ overview.highest_score }}/100</div></div>
+  <div class="card"><div class="label">Services Tracked</div><div class="value">{{ overview.total_services }}</div></div>
+  <div class="card"><div class="label">Findings Tracked</div><div class="value">{{ overview.total_findings }}</div></div>
+</section>
+
+<section class="panel-grid">
+  <div class="panel">
+    <h2>Import Nmap XML</h2>
+    <p class="muted small">Upload an Nmap <code>-oX</code> XML scan file to parse open services, score risks, and store the assessment.</p>
+    <form method="post" action="{{ url_for('upload_xml_assessment') }}" enctype="multipart/form-data" class="form-stack">
+      <input type="file" name="xml_file" accept=".xml,text/xml,application/xml" required>
+      <label class="checkbox-row">
+        <input type="checkbox" name="use_sample_cves" value="1" checked>
+        Match against bundled NVD sample CVE catalog
+      </label>
+      <button type="submit" class="btn">Analyze XML</button>
+    </form>
+  </div>
+
+  <div class="panel">
+    <h2>Quick Sample Demo</h2>
+    <p class="muted small">Run the assessment engine against <code>sample_data/sample_services.json</code> without needing Nmap installed.</p>
+    <form method="post" action="{{ url_for('run_sample_assessment') }}" class="form-stack">
+      <label class="checkbox-row">
+        <input type="checkbox" name="use_sample_cves" value="1">
+        Include CVE matcher context
+      </label>
+      <button type="submit" class="btn">Run Sample Assessment</button>
+    </form>
+  </div>
 </section>
 
 {% if assessments %}
-<section class="table-wrap">
-  <table>
-    <thead>
-      <tr>
-        <th>ID</th>
-        <th>Target</th>
-        <th>Mode</th>
-        <th>Overall Risk</th>
-        <th>Highest Score</th>
-        <th>Services</th>
-        <th>Findings</th>
-        <th>Created (UTC)</th>
-        <th>Action</th>
-      </tr>
-    </thead>
-    <tbody>
-      {% for item in assessments %}
-      <tr>
-        <td>#{{ item.id }}</td>
-        <td><code>{{ item.target }}</code></td>
-        <td>{{ item.source_mode }}</td>
-        <td><span class="pill sev-{{ item.overall_risk|lower }}">{{ item.overall_risk }}</span></td>
-        <td>{{ item.highest_score }}/100</td>
-        <td>{{ item.total_services }}</td>
-        <td>{{ item.total_findings }}</td>
-        <td>{{ item.created_at }}</td>
-        <td><a class="btn" href="{{ url_for('view_assessment', assessment_id=item.id) }}">View</a></td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
+<section class="section">
+  <h2>Assessment History</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>Target</th>
+          <th>Mode</th>
+          <th>Overall Risk</th>
+          <th>Highest Score</th>
+          <th>Services</th>
+          <th>Findings</th>
+          <th>Created (UTC)</th>
+          <th>Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in assessments %}
+        <tr>
+          <td>#{{ item.id }}</td>
+          <td><code>{{ item.target }}</code></td>
+          <td>{{ item.source_mode }}</td>
+          <td><span class="pill sev-{{ item.overall_risk|lower }}">{{ item.overall_risk }}</span></td>
+          <td>{{ item.highest_score }}/100</td>
+          <td>{{ item.total_services }}</td>
+          <td>{{ item.total_findings }}</td>
+          <td>{{ item.created_at }}</td>
+          <td>
+            <div class="row-actions">
+              <a class="btn" href="{{ url_for('view_assessment', assessment_id=item.id) }}">View</a>
+              <a class="btn btn-secondary" href="{{ url_for('download_csv', assessment_id=item.id) }}">CSV</a>
+              <a class="btn btn-secondary" href="{{ url_for('download_html', assessment_id=item.id) }}">HTML</a>
+              <form method="post" action="{{ url_for('delete_assessment', assessment_id=item.id) }}" class="inline-form">
+                <button type="submit" class="btn btn-danger">Delete</button>
+              </form>
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
 </section>
 {% else %}
 <section class="empty-state">
   <h2>No saved assessments yet</h2>
-  <p class="muted">Run an assessment with <code>--save</code> to store results in the database:</p>
-  <pre><code>python3 main.py --xml sample_data/sample_nmap.xml --cve-db sample_data/sample_cves.json --save</code></pre>
+  <p class="muted">Upload an Nmap XML file above, click <strong>Run Sample Assessment</strong>, or save a CLI scan with <code>--save</code>.</p>
 </section>
 {% endif %}
 {% endblock %}

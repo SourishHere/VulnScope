@@ -2,16 +2,27 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
+from engine.assessment_engine import AssessmentEngine
+from engine.models import Service
+from intel.cve_matcher import CVEMatcher
+from intel.nvd_client import load_cve_catalog
 from reports.report_generator import render_csv_report, render_html_report
+from scanner.nmap_scanner import NmapParseError, parse_nmap_xml
 from storage.db import DEFAULT_DB_PATH, AssessmentStore
 
 try:
-    from flask import Flask, Response, abort, jsonify, render_template
+    from flask import Flask, Response, abort, jsonify, redirect, render_template, request, url_for
 except ImportError:  # pragma: no cover - handled cleanly when Flask is not installed
     Flask = None  # type: ignore[assignment]
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+SAMPLE_SERVICES_PATH = PROJECT_ROOT / "sample_data" / "sample_services.json"
+SAMPLE_CVES_PATH = PROJECT_ROOT / "sample_data" / "sample_cves.json"
+MAX_XML_UPLOAD_BYTES = 2 * 1024 * 1024
 
 
 def _serialize_assessment(assessment: dict[str, Any]) -> dict[str, Any]:
@@ -45,6 +56,45 @@ def _serialize_assessment(assessment: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _compute_overview(assessments: list[dict[str, Any]]) -> dict[str, Any]:
+    if not assessments:
+        return {
+            "total_assessments": 0,
+            "highest_score": 0.0,
+            "total_services": 0,
+            "total_findings": 0,
+        }
+    return {
+        "total_assessments": len(assessments),
+        "highest_score": max(float(a.get("highest_score", 0.0)) for a in assessments),
+        "total_services": sum(int(a.get("total_services", 0)) for a in assessments),
+        "total_findings": sum(int(a.get("total_findings", 0)) for a in assessments),
+    }
+
+
+def _run_and_save_assessment(
+    store: AssessmentStore,
+    target: str,
+    source_mode: str,
+    services: list[Service],
+    use_sample_cves: bool = False,
+) -> int:
+    engine = AssessmentEngine()
+    ctx: dict[str, Any] = {}
+    if use_sample_cves and SAMPLE_CVES_PATH.exists():
+        ctx["cve_matcher"] = CVEMatcher(records=load_cve_catalog(SAMPLE_CVES_PATH))
+
+    findings = engine.assess(services, context=ctx)
+    return store.save_assessment(
+        target=target,
+        source_mode=source_mode,
+        services=services,
+        findings=findings,
+        severity_counts=engine.summary(findings),
+        risk_summary=engine.risk_summary(findings),
+    )
+
+
 def create_app(db_path: Path | str = DEFAULT_DB_PATH):
     """Create and configure the VulnScope Flask application."""
     if Flask is None:
@@ -57,12 +107,64 @@ def create_app(db_path: Path | str = DEFAULT_DB_PATH):
         template_folder=str(Path(__file__).resolve().parent / "templates"),
         static_folder=str(Path(__file__).resolve().parent / "static"),
     )
+    app.config["MAX_CONTENT_LENGTH"] = MAX_XML_UPLOAD_BYTES
     store = AssessmentStore(db_path)
 
     @app.get("/")
     def index():
         assessments = store.list_assessments()
-        return render_template("index.html", assessments=assessments)
+        overview = _compute_overview(assessments)
+        error = request.args.get("error")
+        return render_template(
+            "index.html",
+            assessments=assessments,
+            overview=overview,
+            error=error,
+        )
+
+    @app.post("/assessments/run-sample")
+    def run_sample_assessment():
+        raw_services = json.loads(SAMPLE_SERVICES_PATH.read_text(encoding="utf-8"))
+        services = [Service(**s) for s in raw_services]
+        use_cves = request.form.get("use_sample_cves") == "1"
+        aid = _run_and_save_assessment(
+            store=store,
+            target="sample_data/sample_services.json",
+            source_mode="sample",
+            services=services,
+            use_sample_cves=use_cves,
+        )
+        return redirect(url_for("view_assessment", assessment_id=aid))
+
+    @app.post("/assessments/upload-xml")
+    def upload_xml_assessment():
+        uploaded = request.files.get("xml_file")
+        if uploaded is None or not uploaded.filename:
+            return redirect(url_for("index", error="Please select an Nmap XML file to upload."))
+
+        try:
+            xml_text = uploaded.read().decode("utf-8")
+            services = parse_nmap_xml(xml_text)
+        except UnicodeDecodeError:
+            return redirect(url_for("index", error="Uploaded file must be UTF-8 encoded XML."))
+        except NmapParseError as exc:
+            return redirect(url_for("index", error=f"Invalid Nmap XML: {exc}"))
+
+        use_cves = request.form.get("use_sample_cves") == "1"
+        safe_name = Path(uploaded.filename).name
+        aid = _run_and_save_assessment(
+            store=store,
+            target=safe_name,
+            source_mode="xml-upload",
+            services=services,
+            use_sample_cves=use_cves,
+        )
+        return redirect(url_for("view_assessment", assessment_id=aid))
+
+    @app.post("/assessment/<int:assessment_id>/delete")
+    def delete_assessment(assessment_id: int):
+        store.delete_assessment(assessment_id)
+        return redirect(url_for("index"))
 
     @app.get("/assessment/<int:assessment_id>")
     def view_assessment(assessment_id: int):

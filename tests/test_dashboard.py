@@ -1,6 +1,7 @@
 """Unit tests for the Flask web dashboard and API (Milestone 7)."""
 
 import importlib.util
+import io
 import tempfile
 import unittest
 from pathlib import Path
@@ -69,6 +70,35 @@ class TestDashboard(unittest.TestCase):
         html_resp = self.client.get(f"/api/assessments/{self.aid}/report.html")
         self.assertEqual(html_resp.status_code, 200)
         self.assertIn(b"VulnScope Security Assessment Report", html_resp.data)
+
+    def test_run_sample_upload_xml_and_delete_flows(self):
+        sample_resp = self.client.post("/assessments/run-sample", follow_redirects=True)
+        self.assertEqual(sample_resp.status_code, 200)
+        self.assertIn(b"sample_services.json", sample_resp.data)
+
+        xml_bytes = SAMPLE_XML_PATH.read_bytes()
+        upload_resp = self.client.post(
+            "/assessments/upload-xml",
+            data={"xml_file": (io.BytesIO(xml_bytes), "lab_scan.xml"), "use_sample_cves": "1"},
+            content_type="multipart/form-data",
+            follow_redirects=True,
+        )
+        self.assertEqual(upload_resp.status_code, 200)
+        self.assertIn(b"lab_scan.xml", upload_resp.data)
+        self.assertIn(b"CVE-2011-2523", upload_resp.data)
+
+        bad_resp = self.client.post(
+            "/assessments/upload-xml",
+            data={"xml_file": (io.BytesIO(b"<broken"), "bad.xml")},
+            content_type="multipart/form-data",
+            follow_redirects=True,
+        )
+        self.assertEqual(bad_resp.status_code, 200)
+        self.assertIn(b"Invalid Nmap XML", bad_resp.data)
+
+        del_resp = self.client.post(f"/assessment/{self.aid}/delete", follow_redirects=True)
+        self.assertEqual(del_resp.status_code, 200)
+        self.assertEqual(self.client.get(f"/assessment/{self.aid}").status_code, 404)
 
 
 if __name__ == "__main__":

@@ -3,3 +3,5 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 .vulnscope_nvd_cache.json
+vulnscope.db
+*.db

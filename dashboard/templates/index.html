@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}Assessments — VulnScope{% endblock %}
+{% block content %}
+<section class="hero">
+  <h1>Assessment History</h1>
+  <p class="muted">Authorised vulnerability assessments stored in SQLite.</p>
+</section>
+
+{% if assessments %}
+<section class="table-wrap">
+  <table>
+    <thead>
+      <tr>
+        <th>ID</th>
+        <th>Target</th>
+        <th>Mode</th>
+        <th>Overall Risk</th>
+        <th>Highest Score</th>
+        <th>Services</th>
+        <th>Findings</th>
+        <th>Created (UTC)</th>
+        <th>Action</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for item in assessments %}
+      <tr>
+        <td>#{{ item.id }}</td>
+        <td><code>{{ item.target }}</code></td>
+        <td>{{ item.source_mode }}</td>
+        <td><span class="pill sev-{{ item.overall_risk|lower }}">{{ item.overall_risk }}</span></td>
+        <td>{{ item.highest_score }}/100</td>
+        <td>{{ item.total_services }}</td>
+        <td>{{ item.total_findings }}</td>
+        <td>{{ item.created_at }}</td>
+        <td><a class="btn" href="{{ url_for('view_assessment', assessment_id=item.id) }}">View</a></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% else %}
+<section class="empty-state">
+  <h2>No saved assessments yet</h2>
+  <p class="muted">Run an assessment with <code>--save</code> to store results in the database:</p>
+  <pre><code>python3 main.py --xml sample_data/sample_nmap.xml --cve-db sample_data/sample_cves.json --save</code></pre>
+</section>
+{% endif %}
+{% endblock %}

@@ -135,6 +135,40 @@ class TestCLI(unittest.TestCase):
             self.assertEqual(data["findings"][0]["cve"], "CVE-2011-2523")
             self.assertIn("risk_score", data["findings"][0])
 
+    def test_save_history_show_and_report_exports(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "cli.db"
+            csv_path = Path(tmpdir) / "out.csv"
+            html_path = Path(tmpdir) / "out.html"
+            md_path = Path(tmpdir) / "out.md"
+
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                rc = cli.main([
+                    "--xml", str(SAMPLE_XML_PATH),
+                    "--cve-db", str(SAMPLE_CVES_PATH),
+                    "--save", "--db", str(db_path),
+                    "--csv-out", str(csv_path),
+                    "--html-out", str(html_path),
+                    "--md-out", str(md_path),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertIn("Saved assessment #1", stdout.getvalue())
+            self.assertTrue(csv_path.exists() and html_path.exists() and md_path.exists())
+
+            hist_out = io.StringIO()
+            with redirect_stdout(hist_out):
+                rc_hist = cli.main(["--history", "--db", str(db_path)])
+            self.assertEqual(rc_hist, 0)
+            self.assertIn("#1 |", hist_out.getvalue())
+
+            show_out = io.StringIO()
+            with redirect_stdout(show_out):
+                rc_show = cli.main(["--show-assessment", "1", "--db", str(db_path)])
+            self.assertEqual(rc_show, 0)
+            self.assertIn("Assessment ID: #1", show_out.getvalue())
+            self.assertIn("CVE-2011-2523", show_out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

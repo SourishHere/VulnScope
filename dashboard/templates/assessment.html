@@ -1,0 +1,141 @@
+{% extends "base.html" %}
+{% block title %}Assessment #{{ assessment.id }} — VulnScope{% endblock %}
+{% block content %}
+<section class="hero row-between">
+  <div>
+    <p class="muted"><a href="{{ url_for('index') }}">&larr; All Assessments</a></p>
+    <h1>Assessment #{{ assessment.id }}: <code>{{ assessment.target }}</code></h1>
+    <p class="muted">
+      Mode: {{ assessment.source_mode }} &middot;
+      Recorded: {{ assessment.created_at }} &middot;
+      Overall Risk: <span class="pill sev-{{ assessment.overall_risk|lower }}">{{ assessment.overall_risk }}</span>
+      ({{ assessment.highest_score }}/100)
+    </p>
+  </div>
+  <div class="actions">
+    <a class="btn" href="{{ url_for('download_csv', assessment_id=assessment.id) }}">Export CSV</a>
+    <a class="btn" href="{{ url_for('download_html', assessment_id=assessment.id) }}">HTML Report</a>
+    <a class="btn" href="{{ url_for('api_get_assessment', assessment_id=assessment.id) }}">JSON API</a>
+  </div>
+</section>
+
+<section class="cards">
+  <div class="card"><div class="label">Critical</div><div class="value">{{ assessment.severity_counts.get('Critical', 0) }}</div></div>
+  <div class="card"><div class="label">High</div><div class="value">{{ assessment.severity_counts.get('High', 0) }}</div></div>
+  <div class="card"><div class="label">Medium</div><div class="value">{{ assessment.severity_counts.get('Medium', 0) }}</div></div>
+  <div class="card"><div class="label">Low</div><div class="value">{{ assessment.severity_counts.get('Low', 0) }}</div></div>
+  <div class="card"><div class="label">Info</div><div class="value">{{ assessment.severity_counts.get('Info', 0) }}</div></div>
+  <div class="card"><div class="label">Confirmed</div><div class="value">{{ assessment.risk_summary.get('confirmed_actionable', 0) }}</div></div>
+  <div class="card"><div class="label">Needs Verify</div><div class="value">{{ assessment.risk_summary.get('needs_verification', 0) }}</div></div>
+</section>
+
+<section class="section">
+  <h2>Discovered Services ({{ assessment.services|length }})</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Host</th>
+        <th>Port / Protocol</th>
+        <th>State</th>
+        <th>Service</th>
+        <th>Product / Version</th>
+        <th>CPEs</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for svc in assessment.services %}
+      <tr>
+        <td><code>{{ svc.raw.get('host', '-') }}</code></td>
+        <td>{{ svc.port }}/{{ svc.raw.get('protocol', 'tcp') }}</td>
+        <td>{{ svc.state }}</td>
+        <td>{{ svc.name or 'unknown' }}</td>
+        <td>{{ [svc.product, svc.version, svc.extrainfo]|select|join(' ') or '-' }}</td>
+        <td><code>{{ svc.normalized_cpes|join(', ') or '-' }}</code></td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6" class="muted">No open services discovered.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="section">
+  <div class="row-between">
+    <h2>Prioritised Findings ({{ assessment.findings|length }})</h2>
+    <div class="filters">
+      <label>
+        Severity:
+        <select id="sevFilter">
+          <option value="all">All</option>
+          <option value="Critical">Critical</option>
+          <option value="High">High</option>
+          <option value="Medium">Medium</option>
+          <option value="Low">Low</option>
+          <option value="Info">Info</option>
+        </select>
+      </label>
+      <label>
+        Verification:
+        <select id="verifyFilter">
+          <option value="all">All</option>
+          <option value="confirmed">Confirmed only</option>
+          <option value="verify">Needs verification</option>
+        </select>
+      </label>
+    </div>
+  </div>
+
+  <div id="findingsList">
+    {% for f in assessment.findings %}
+    <article class="finding sev-border-{{ f.severity|lower }}"
+             data-severity="{{ f.severity }}"
+             data-verify="{{ 'verify' if f.needs_manual_verification else 'confirmed' }}">
+      <div class="finding-head">
+        <span class="pill sev-{{ f.severity|lower }}">{{ f.severity }}</span>
+        <h3>{{ f.title }}</h3>
+        {% if f.cve %}
+        <span class="tag">{{ f.cve }}{% if f.cvss_score is not none %} &middot; CVSS {{ f.cvss_score }}{% endif %}</span>
+        {% endif %}
+        {% if f.needs_manual_verification %}
+        <span class="tag warn">Requires Manual Verification</span>
+        {% else %}
+        <span class="tag ok">Confirmed</span>
+        {% endif %}
+      </div>
+      <p class="meta">
+        Rule: <code>{{ f.rule_id }}</code> &middot;
+        Endpoint: <code>{{ (f.host ~ ':' if f.host else '') ~ (f.port if f.port is not none else '-') }}</code> &middot;
+        Risk: <strong>{{ f.risk_score }}/100 ({{ f.priority }})</strong> &middot;
+        Confidence: {{ f.confidence }}
+      </p>
+      <p><strong>Evidence:</strong> {{ f.evidence }}</p>
+      <p><strong>Description:</strong> {{ f.description }}</p>
+      <p><strong>Remediation:</strong> {{ f.recommendation }}</p>
+    </article>
+    {% else %}
+    <p class="muted">No security findings reported for this assessment.</p>
+    {% endfor %}
+  </div>
+</section>
+
+<script>
+  (function () {
+    const sevSelect = document.getElementById("sevFilter");
+    const verifySelect = document.getElementById("verifyFilter");
+    if (!sevSelect || !verifySelect) return;
+
+    function applyFilters() {
+      const sev = sevSelect.value;
+      const ver = verifySelect.value;
+      document.querySelectorAll("#findingsList .finding").forEach((el) => {
+        const matchSev = sev === "all" || el.dataset.severity === sev;
+        const matchVer = ver === "all" || el.dataset.verify === ver;
+        el.style.display = matchSev && matchVer ? "" : "none";
+      });
+    }
+
+    sevSelect.addEventListener("change", applyFilters);
+    verifySelect.addEventListener("change", applyFilters);
+  })();
+</script>
+{% endblock %}

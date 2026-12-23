@@ -2,86 +2,130 @@
 {% block title %}Assessment #{{ assessment.id }} — VulnScope{% endblock %}
 {% block content %}
 <section class="hero row-between">
-  <div>
-    <p class="muted"><a href="{{ url_for('index') }}">&larr; All Assessments</a></p>
+  <div class="hero-left">
+    <p class="eyebrow"><a href="{{ url_for('index') }}">&larr; Back to Assessments</a></p>
     <h1>Assessment #{{ assessment.id }}: <code>{{ assessment.target }}</code></h1>
     <p class="muted">
-      Mode: {{ assessment.source_mode }} &middot;
-      Recorded: {{ assessment.created_at }} &middot;
+      <span class="mode-badge">{{ assessment.source_mode }}</span> &middot;
+      Recorded: <span class="mono">{{ assessment.created_at }}</span> &middot;
       Overall Risk: <span class="pill sev-{{ assessment.overall_risk|lower }}">{{ assessment.overall_risk }}</span>
-      ({{ assessment.highest_score }}/100)
     </p>
   </div>
-  <div class="actions">
-    <a class="btn" href="{{ url_for('download_csv', assessment_id=assessment.id) }}">Export CSV</a>
-    <a class="btn" href="{{ url_for('download_html', assessment_id=assessment.id) }}">HTML Report</a>
-    <a class="btn" href="{{ url_for('api_get_assessment', assessment_id=assessment.id) }}">JSON API</a>
+  <div class="hero-right">
+    <div class="gauge-wrap" title="Highest prioritised finding risk score">
+      {% set pct = assessment.highest_score|float %}
+      {% set dash = (pct * 1.508)|round(1) %}
+      <svg class="gauge" viewBox="0 0 60 60" aria-hidden="true">
+        <circle class="gauge-bg" cx="30" cy="30" r="24"/>
+        <circle class="gauge-fg gauge-{{ assessment.overall_risk|lower }}" cx="30" cy="30" r="24"
+                stroke-dasharray="{{ dash }} 150.8" transform="rotate(-90 30 30)"/>
+      </svg>
+      <div class="gauge-label">
+        <span class="gauge-num">{{ assessment.highest_score }}</span>
+        <span class="gauge-sub">/100</span>
+      </div>
+    </div>
+    <div class="actions">
+      <a class="btn" href="{{ url_for('download_csv', assessment_id=assessment.id) }}">Export CSV</a>
+      <a class="btn btn-secondary" href="{{ url_for('download_html', assessment_id=assessment.id) }}">HTML Report</a>
+      <a class="btn btn-secondary" href="{{ url_for('api_get_assessment', assessment_id=assessment.id) }}">JSON API</a>
+    </div>
   </div>
 </section>
 
-<section class="cards">
-  <div class="card"><div class="label">Critical</div><div class="value">{{ assessment.severity_counts.get('Critical', 0) }}</div></div>
-  <div class="card"><div class="label">High</div><div class="value">{{ assessment.severity_counts.get('High', 0) }}</div></div>
-  <div class="card"><div class="label">Medium</div><div class="value">{{ assessment.severity_counts.get('Medium', 0) }}</div></div>
-  <div class="card"><div class="label">Low</div><div class="value">{{ assessment.severity_counts.get('Low', 0) }}</div></div>
-  <div class="card"><div class="label">Info</div><div class="value">{{ assessment.severity_counts.get('Info', 0) }}</div></div>
-  <div class="card"><div class="label">Confirmed</div><div class="value">{{ assessment.risk_summary.get('confirmed_actionable', 0) }}</div></div>
-  <div class="card"><div class="label">Needs Verify</div><div class="value">{{ assessment.risk_summary.get('needs_verification', 0) }}</div></div>
+<section class="cards cards-7">
+  <button type="button" class="card card-filter card-accent-critical" data-sev-pick="Critical">
+    <div class="label">Critical</div>
+    <div class="value">{{ assessment.severity_counts.get('Critical', 0) }}</div>
+  </button>
+  <button type="button" class="card card-filter card-accent-high" data-sev-pick="High">
+    <div class="label">High</div>
+    <div class="value">{{ assessment.severity_counts.get('High', 0) }}</div>
+  </button>
+  <button type="button" class="card card-filter card-accent-medium" data-sev-pick="Medium">
+    <div class="label">Medium</div>
+    <div class="value">{{ assessment.severity_counts.get('Medium', 0) }}</div>
+  </button>
+  <button type="button" class="card card-filter card-accent-low" data-sev-pick="Low">
+    <div class="label">Low</div>
+    <div class="value">{{ assessment.severity_counts.get('Low', 0) }}</div>
+  </button>
+  <button type="button" class="card card-filter card-accent-info" data-sev-pick="Info">
+    <div class="label">Info</div>
+    <div class="value">{{ assessment.severity_counts.get('Info', 0) }}</div>
+  </button>
+  <div class="card card-accent-green">
+    <div class="label">Confirmed</div>
+    <div class="value">{{ assessment.risk_summary.get('confirmed_actionable', 0) }}</div>
+  </div>
+  <div class="card card-accent-amber">
+    <div class="label">Needs Verify</div>
+    <div class="value">{{ assessment.risk_summary.get('needs_verification', 0) }}</div>
+  </div>
 </section>
 
 <section class="section">
   <h2>Discovered Services ({{ assessment.services|length }})</h2>
-  <table>
-    <thead>
-      <tr>
-        <th>Host</th>
-        <th>Port / Protocol</th>
-        <th>State</th>
-        <th>Service</th>
-        <th>Product / Version</th>
-        <th>CPEs</th>
-      </tr>
-    </thead>
-    <tbody>
-      {% for svc in assessment.services %}
-      <tr>
-        <td><code>{{ svc.raw.get('host', '-') }}</code></td>
-        <td>{{ svc.port }}/{{ svc.raw.get('protocol', 'tcp') }}</td>
-        <td>{{ svc.state }}</td>
-        <td>{{ svc.name or 'unknown' }}</td>
-        <td>{{ [svc.product, svc.version, svc.extrainfo]|select|join(' ') or '-' }}</td>
-        <td><code>{{ svc.normalized_cpes|join(', ') or '-' }}</code></td>
-      </tr>
-      {% else %}
-      <tr><td colspan="6" class="muted">No open services discovered.</td></tr>
-      {% endfor %}
-    </tbody>
-  </table>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Host</th>
+          <th>Port / Protocol</th>
+          <th>State</th>
+          <th>Service</th>
+          <th>Product / Version</th>
+          <th>Normalized CPEs</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for svc in assessment.services %}
+        <tr>
+          <td class="mono">{{ svc.raw.get('host', '-') }}</td>
+          <td class="mono">{{ svc.port }}/{{ svc.raw.get('protocol', 'tcp') }}</td>
+          <td><span class="state-dot"></span> {{ svc.state }}</td>
+          <td><strong>{{ svc.name or 'unknown' }}</strong></td>
+          <td>{{ [svc.product, svc.version, svc.extrainfo]|select|join(' ') or '-' }}</td>
+          <td>
+            {% if svc.normalized_cpes %}
+              {% for cpe in svc.normalized_cpes %}
+              <code class="cpe-chip">{{ cpe }}</code>
+              {% endfor %}
+            {% else %}
+              <span class="muted">-</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="6" class="muted">No open services discovered.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
 </section>
 
 <section class="section">
-  <div class="row-between">
-    <h2>Prioritised Findings ({{ assessment.findings|length }})</h2>
+  <div class="row-between section-head">
+    <div>
+      <h2>Prioritised Findings</h2>
+      <p class="muted small" id="findingCountText">Showing {{ assessment.findings|length }} of {{ assessment.findings|length }} findings</p>
+    </div>
     <div class="filters">
-      <label>
-        Severity:
-        <select id="sevFilter">
-          <option value="all">All</option>
-          <option value="Critical">Critical</option>
-          <option value="High">High</option>
-          <option value="Medium">Medium</option>
-          <option value="Low">Low</option>
-          <option value="Info">Info</option>
-        </select>
-      </label>
-      <label>
-        Verification:
-        <select id="verifyFilter">
-          <option value="all">All</option>
-          <option value="confirmed">Confirmed only</option>
-          <option value="verify">Needs verification</option>
-        </select>
-      </label>
+      <input type="search" id="findingSearch" class="search-input" placeholder="Search CVE, rule, port...">
+      <select id="sevFilter" aria-label="Filter by severity">
+        <option value="all">Severity: All</option>
+        <option value="Critical">Critical</option>
+        <option value="High">High</option>
+        <option value="Medium">Medium</option>
+        <option value="Low">Low</option>
+        <option value="Info">Info</option>
+      </select>
+      <select id="verifyFilter" aria-label="Filter by verification">
+        <option value="all">Verification: All</option>
+        <option value="confirmed">Confirmed only</option>
+        <option value="verify">Needs verification</option>
+      </select>
+      <button type="button" id="resetFilters" class="btn btn-sm btn-secondary">Reset</button>
     </div>
   </div>
 
@@ -89,31 +133,48 @@
     {% for f in assessment.findings %}
     <article class="finding sev-border-{{ f.severity|lower }}"
              data-severity="{{ f.severity }}"
-             data-verify="{{ 'verify' if f.needs_manual_verification else 'confirmed' }}">
+             data-verify="{{ 'verify' if f.needs_manual_verification else 'confirmed' }}"
+             data-search="{{ (f.title ~ ' ' ~ f.rule_id ~ ' ' ~ (f.cve or '') ~ ' ' ~ (f.host or '') ~ ' ' ~ (f.port or '') ~ ' ' ~ f.evidence)|lower }}">
       <div class="finding-head">
         <span class="pill sev-{{ f.severity|lower }}">{{ f.severity }}</span>
         <h3>{{ f.title }}</h3>
         {% if f.cve %}
-        <span class="tag">{{ f.cve }}{% if f.cvss_score is not none %} &middot; CVSS {{ f.cvss_score }}{% endif %}</span>
+        <span class="tag tag-cve">{{ f.cve }}{% if f.cvss_score is not none %} &middot; CVSS {{ f.cvss_score }}{% endif %}</span>
         {% endif %}
         {% if f.needs_manual_verification %}
         <span class="tag warn">Requires Manual Verification</span>
         {% else %}
         <span class="tag ok">Confirmed</span>
         {% endif %}
+        <span class="risk-pill">Risk {{ f.risk_score }}/100 &middot; {{ f.priority }}</span>
       </div>
+
       <p class="meta">
         Rule: <code>{{ f.rule_id }}</code> &middot;
         Endpoint: <code>{{ (f.host ~ ':' if f.host else '') ~ (f.port if f.port is not none else '-') }}</code> &middot;
-        Risk: <strong>{{ f.risk_score }}/100 ({{ f.priority }})</strong> &middot;
-        Confidence: {{ f.confidence }}
+        Confidence: <strong>{{ f.confidence }}</strong>
       </p>
-      <p><strong>Evidence:</strong> {{ f.evidence }}</p>
-      <p><strong>Description:</strong> {{ f.description }}</p>
-      <p><strong>Remediation:</strong> {{ f.recommendation }}</p>
+
+      {% if f.risk_factors %}
+      <div class="factor-row">
+        <span class="factor-chip">Base: {{ f.risk_factors.get('base_source', '-') }} ({{ f.risk_factors.get('base_score', '-') }})</span>
+        <span class="factor-chip">Confidence &times;{{ f.risk_factors.get('confidence_factor', '-') }}</span>
+        <span class="factor-chip">Verification &times;{{ f.risk_factors.get('verification_factor', '-') }}</span>
+        <span class="factor-chip">Exposure: {{ f.risk_factors.get('exposure_scope', '-') }} &times;{{ f.risk_factors.get('exposure_factor', '-') }}</span>
+        <span class="factor-chip">Evidence: {{ f.risk_factors.get('evidence_quality', '-') }} &times;{{ f.risk_factors.get('evidence_factor', '-') }}</span>
+      </div>
+      {% endif %}
+
+      <div class="finding-body">
+        <p><strong>Evidence:</strong> {{ f.evidence }}</p>
+        <p><strong>Description:</strong> {{ f.description }}</p>
+        <p><strong>Remediation:</strong> {{ f.recommendation }}</p>
+      </div>
     </article>
     {% else %}
-    <p class="muted">No security findings reported for this assessment.</p>
+    <section class="empty-state">
+      <p class="muted">No security findings reported for this assessment.</p>
+    </section>
     {% endfor %}
   </div>
 </section>
@@ -122,20 +183,56 @@
   (function () {
     const sevSelect = document.getElementById("sevFilter");
     const verifySelect = document.getElementById("verifyFilter");
+    const searchInput = document.getElementById("findingSearch");
+    const resetBtn = document.getElementById("resetFilters");
+    const countText = document.getElementById("findingCountText");
+    const cards = document.querySelectorAll("#findingsList .finding");
+    const sevButtons = document.querySelectorAll("[data-sev-pick]");
     if (!sevSelect || !verifySelect) return;
 
     function applyFilters() {
       const sev = sevSelect.value;
       const ver = verifySelect.value;
-      document.querySelectorAll("#findingsList .finding").forEach((el) => {
+      const q = searchInput ? searchInput.value.trim().toLowerCase() : "";
+      let shown = 0;
+
+      cards.forEach((el) => {
         const matchSev = sev === "all" || el.dataset.severity === sev;
         const matchVer = ver === "all" || el.dataset.verify === ver;
-        el.style.display = matchSev && matchVer ? "" : "none";
+        const matchSearch = !q || el.dataset.search.includes(q);
+        const visible = matchSev && matchVer && matchSearch;
+        el.style.display = visible ? "" : "none";
+        if (visible) shown += 1;
+      });
+
+      if (countText) {
+        countText.textContent = "Showing " + shown + " of " + cards.length + " findings";
+      }
+      sevButtons.forEach((btn) => {
+        btn.classList.toggle("is-active", btn.dataset.sevPick === sev);
       });
     }
 
     sevSelect.addEventListener("change", applyFilters);
     verifySelect.addEventListener("change", applyFilters);
+    if (searchInput) searchInput.addEventListener("input", applyFilters);
+
+    sevButtons.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = btn.dataset.sevPick;
+        sevSelect.value = sevSelect.value === target ? "all" : target;
+        applyFilters();
+      });
+    });
+
+    if (resetBtn) {
+      resetBtn.addEventListener("click", () => {
+        sevSelect.value = "all";
+        verifySelect.value = "all";
+        if (searchInput) searchInput.value = "";
+        applyFilters();
+      });
+    }
   })();
 </script>
 {% endblock %}

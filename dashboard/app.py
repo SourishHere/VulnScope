@@ -57,18 +57,41 @@ def _serialize_assessment(assessment: dict[str, Any]) -> dict[str, Any]:
 
 
 def _compute_overview(assessments: list[dict[str, Any]]) -> dict[str, Any]:
+    severity_totals = {"Critical": 0, "High": 0, "Medium": 0, "Low": 0, "Info": 0}
     if not assessments:
         return {
             "total_assessments": 0,
             "highest_score": 0.0,
+            "overall_risk": "Minimal",
             "total_services": 0,
             "total_findings": 0,
+            "severity_totals": severity_totals,
         }
+
+    for item in assessments:
+        counts = item.get("severity_counts") or {}
+        for sev in severity_totals:
+            severity_totals[sev] += int(counts.get(sev, 0))
+
+    highest_score = max(float(a.get("highest_score", 0.0)) for a in assessments)
+    if severity_totals["Critical"] > 0 or highest_score >= 80.0:
+        overall_risk = "Critical"
+    elif severity_totals["High"] > 0 or highest_score >= 60.0:
+        overall_risk = "High"
+    elif severity_totals["Medium"] > 0 or highest_score >= 35.0:
+        overall_risk = "Medium"
+    elif severity_totals["Low"] > 0 or highest_score >= 15.0:
+        overall_risk = "Low"
+    else:
+        overall_risk = "Minimal"
+
     return {
         "total_assessments": len(assessments),
-        "highest_score": max(float(a.get("highest_score", 0.0)) for a in assessments),
+        "highest_score": highest_score,
+        "overall_risk": overall_risk,
         "total_services": sum(int(a.get("total_services", 0)) for a in assessments),
         "total_findings": sum(int(a.get("total_findings", 0)) for a in assessments),
+        "severity_totals": severity_totals,
     }
 
 

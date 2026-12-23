@@ -2,8 +2,11 @@
 {% block title %}Assessments — VulnScope{% endblock %}
 {% block content %}
 <section class="hero">
-  <h1>Security Assessments</h1>
-  <p class="muted">Overview of authorised assessments stored in SQLite, offline Nmap XML imports, and report exports.</p>
+  <div>
+    <p class="eyebrow">SECURITY OPERATIONS OVERVIEW</p>
+    <h1>Vulnerability Assessments</h1>
+    <p class="muted">Inspect Nmap service inventories, NVD CVE matches, risk scores, and exportable reports.</p>
+  </div>
 </section>
 
 {% if error %}
@@ -13,18 +16,62 @@
 {% endif %}
 
 <section class="cards">
-  <div class="card"><div class="label">Assessments</div><div class="value">{{ overview.total_assessments }}</div></div>
-  <div class="card"><div class="label">Peak Risk Score</div><div class="value">{{ overview.highest_score }}/100</div></div>
-  <div class="card"><div class="label">Services Tracked</div><div class="value">{{ overview.total_services }}</div></div>
-  <div class="card"><div class="label">Findings Tracked</div><div class="value">{{ overview.total_findings }}</div></div>
+  <div class="card card-accent-blue">
+    <div class="label">Assessments</div>
+    <div class="value">{{ overview.total_assessments }}</div>
+    <div class="sub">Saved in SQLite</div>
+  </div>
+  <div class="card card-accent-{{ overview.overall_risk|lower }}">
+    <div class="label">Peak Risk Score</div>
+    <div class="value">{{ overview.highest_score }}<span class="unit">/100</span></div>
+    <div class="sub">Overall: <span class="pill sev-{{ overview.overall_risk|lower }}">{{ overview.overall_risk }}</span></div>
+  </div>
+  <div class="card card-accent-cyan">
+    <div class="label">Open Services</div>
+    <div class="value">{{ overview.total_services }}</div>
+    <div class="sub">Across all targets</div>
+  </div>
+  <div class="card card-accent-amber">
+    <div class="label">Total Findings</div>
+    <div class="value">{{ overview.total_findings }}</div>
+    <div class="sub">{{ overview.severity_totals.Critical }} Critical &middot; {{ overview.severity_totals.High }} High</div>
+  </div>
 </section>
+
+{% if overview.total_findings > 0 %}
+<section class="panel distribution-panel">
+  <div class="row-between">
+    <span class="dist-title">Findings Distribution Across Assessments</span>
+    <span class="dist-legend">
+      <span class="leg"><i class="dot sev-critical"></i> Critical ({{ overview.severity_totals.Critical }})</span>
+      <span class="leg"><i class="dot sev-high"></i> High ({{ overview.severity_totals.High }})</span>
+      <span class="leg"><i class="dot sev-medium"></i> Medium ({{ overview.severity_totals.Medium }})</span>
+      <span class="leg"><i class="dot sev-low"></i> Low ({{ overview.severity_totals.Low }})</span>
+      <span class="leg"><i class="dot sev-info"></i> Info ({{ overview.severity_totals.Info }})</span>
+    </span>
+  </div>
+  <div class="stacked-bar" aria-label="Severity distribution">
+    {% for sev in ['Critical', 'High', 'Medium', 'Low', 'Info'] %}
+      {% set cnt = overview.severity_totals[sev] %}
+      {% if cnt > 0 %}
+      <span class="bar-seg sev-{{ sev|lower }}" style="width: {{ (cnt / overview.total_findings * 100)|round(2) }}%" title="{{ sev }}: {{ cnt }}"></span>
+      {% endif %}
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
 
 <section class="panel-grid">
   <div class="panel">
-    <h2>Import Nmap XML</h2>
-    <p class="muted small">Upload an Nmap <code>-oX</code> XML scan file to parse open services, score risks, and store the assessment.</p>
+    <div class="panel-head">
+      <h2>Import Nmap XML</h2>
+      <span class="tag">Offline `-oX`</span>
+    </div>
+    <p class="muted small">Upload an Nmap XML scan file to extract open services, normalise CPEs, score risks, and store the assessment.</p>
     <form method="post" action="{{ url_for('upload_xml_assessment') }}" enctype="multipart/form-data" class="form-stack">
-      <input type="file" name="xml_file" accept=".xml,text/xml,application/xml" required>
+      <label class="file-drop">
+        <input type="file" name="xml_file" accept=".xml,text/xml,application/xml" required>
+      </label>
       <label class="checkbox-row">
         <input type="checkbox" name="use_sample_cves" value="1" checked>
         Match against bundled NVD sample CVE catalog
@@ -34,8 +81,11 @@
   </div>
 
   <div class="panel">
-    <h2>Quick Sample Demo</h2>
-    <p class="muted small">Run the assessment engine against <code>sample_data/sample_services.json</code> without needing Nmap installed.</p>
+    <div class="panel-head">
+      <h2>Quick Sample Demo</h2>
+      <span class="tag">No Nmap needed</span>
+    </div>
+    <p class="muted small">Evaluate <code>sample_data/sample_services.json</code> using the rule engine and RiskAnalyzer in one click.</p>
     <form method="post" action="{{ url_for('run_sample_assessment') }}" class="form-stack">
       <label class="checkbox-row">
         <input type="checkbox" name="use_sample_cves" value="1">
@@ -48,40 +98,57 @@
 
 {% if assessments %}
 <section class="section">
-  <h2>Assessment History</h2>
+  <div class="row-between section-head">
+    <h2>Assessment History ({{ assessments|length }})</h2>
+    <input type="search" id="historySearch" class="search-input" placeholder="Search target or mode...">
+  </div>
   <div class="table-wrap">
-    <table>
+    <table id="historyTable">
       <thead>
         <tr>
           <th>ID</th>
           <th>Target</th>
           <th>Mode</th>
           <th>Overall Risk</th>
-          <th>Highest Score</th>
+          <th>Risk Score</th>
+          <th>Breakdown</th>
           <th>Services</th>
-          <th>Findings</th>
           <th>Created (UTC)</th>
           <th>Actions</th>
         </tr>
       </thead>
       <tbody>
         {% for item in assessments %}
-        <tr>
-          <td>#{{ item.id }}</td>
-          <td><code>{{ item.target }}</code></td>
-          <td>{{ item.source_mode }}</td>
+        <tr data-search="{{ (item.target ~ ' ' ~ item.source_mode ~ ' ' ~ item.overall_risk)|lower }}">
+          <td class="mono">#{{ item.id }}</td>
+          <td><a class="target-link" href="{{ url_for('view_assessment', assessment_id=item.id) }}"><code>{{ item.target }}</code></a></td>
+          <td><span class="mode-badge">{{ item.source_mode }}</span></td>
           <td><span class="pill sev-{{ item.overall_risk|lower }}">{{ item.overall_risk }}</span></td>
-          <td>{{ item.highest_score }}/100</td>
-          <td>{{ item.total_services }}</td>
-          <td>{{ item.total_findings }}</td>
-          <td>{{ item.created_at }}</td>
+          <td>
+            <div class="score-cell">
+              <div class="mini-bar"><span class="mini-fill sev-{{ item.overall_risk|lower }}" style="width: {{ item.highest_score }}%"></span></div>
+              <span class="mono">{{ item.highest_score }}</span>
+            </div>
+          </td>
+          <td>
+            <div class="mini-counts">
+              {% if item.severity_counts.get('Critical', 0) %}<span class="mc sev-critical">{{ item.severity_counts.get('Critical', 0) }}C</span>{% endif %}
+              {% if item.severity_counts.get('High', 0) %}<span class="mc sev-high">{{ item.severity_counts.get('High', 0) }}H</span>{% endif %}
+              {% if item.severity_counts.get('Medium', 0) %}<span class="mc sev-medium">{{ item.severity_counts.get('Medium', 0) }}M</span>{% endif %}
+              {% if item.severity_counts.get('Low', 0) %}<span class="mc sev-low">{{ item.severity_counts.get('Low', 0) }}L</span>{% endif %}
+              {% if item.severity_counts.get('Info', 0) %}<span class="mc sev-info">{{ item.severity_counts.get('Info', 0) }}I</span>{% endif %}
+              {% if item.total_findings == 0 %}<span class="muted">0</span>{% endif %}
+            </div>
+          </td>
+          <td class="mono">{{ item.total_services }}</td>
+          <td class="mono muted small">{{ item.created_at }}</td>
           <td>
             <div class="row-actions">
-              <a class="btn" href="{{ url_for('view_assessment', assessment_id=item.id) }}">View</a>
-              <a class="btn btn-secondary" href="{{ url_for('download_csv', assessment_id=item.id) }}">CSV</a>
-              <a class="btn btn-secondary" href="{{ url_for('download_html', assessment_id=item.id) }}">HTML</a>
-              <form method="post" action="{{ url_for('delete_assessment', assessment_id=item.id) }}" class="inline-form">
-                <button type="submit" class="btn btn-danger">Delete</button>
+              <a class="btn btn-sm" href="{{ url_for('view_assessment', assessment_id=item.id) }}">View</a>
+              <a class="btn btn-sm btn-secondary" href="{{ url_for('download_csv', assessment_id=item.id) }}">CSV</a>
+              <a class="btn btn-sm btn-secondary" href="{{ url_for('download_html', assessment_id=item.id) }}">HTML</a>
+              <form method="post" action="{{ url_for('delete_assessment', assessment_id=item.id) }}" class="inline-form" onsubmit="return confirm('Delete assessment #{{ item.id }}?');">
+                <button type="submit" class="btn btn-sm btn-danger">Delete</button>
               </form>
             </div>
           </td>
@@ -91,6 +158,18 @@
     </table>
   </div>
 </section>
+<script>
+  (function () {
+    const input = document.getElementById("historySearch");
+    if (!input) return;
+    input.addEventListener("input", function () {
+      const q = input.value.trim().toLowerCase();
+      document.querySelectorAll("#historyTable tbody tr").forEach((tr) => {
+        tr.style.display = !q || tr.dataset.search.includes(q) ? "" : "none";
+      });
+    });
+  })();
+</script>
 {% else %}
 <section class="empty-state">
   <h2>No saved assessments yet</h2>

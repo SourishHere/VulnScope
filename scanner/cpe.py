@@ -36,10 +36,37 @@ def cpe22_uri_to_cpe23(cpe: str) -> str:
         result.append("".join(("\\" + ch) if ch in _ESCAPE or ch.isspace() else ch for ch in decoded))
     return "cpe:2.3:" + ":".join(result)
 
+def parse_cpe23(cpe: str) -> Optional[list[str]]:
+    """Split a CPE 2.3 formatted string into its 11 unescaped attributes."""
+    if not isinstance(cpe, str) or not cpe.startswith("cpe:2.3:"):
+        return None
+    body = cpe[8:]
+    fields: list[str] = []
+    current: list[str] = []
+    escaped = False
+    for ch in body:
+        if escaped:
+            current.append(ch)
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == ":":
+            fields.append("".join(current))
+            current = []
+        else:
+            current.append(ch)
+    if escaped:
+        return None
+    fields.append("".join(current))
+    if len(fields) != 11:
+        return None
+    return fields
+
+
 def normalize_cpe(cpe: str) -> Optional[str]:
     """Return a CPE 2.3 formatted string, or None when safely unsupported."""
     if cpe.startswith("cpe:2.3:"):
-        return cpe
+        return cpe if parse_cpe23(cpe) is not None else None
     if cpe.startswith("cpe:/"):
         try:
             return cpe22_uri_to_cpe23(cpe)

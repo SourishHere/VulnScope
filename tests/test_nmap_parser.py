@@ -143,6 +143,29 @@ class TestNmapParser(unittest.TestCase):
         # Closed telnet on 192.0.2.10 must not trigger a second telnet finding
         self.assertEqual(rule_ids.count("NET-TELNET-001"), 1)
 
+    def test_extracts_host_os_evidence_and_skips_low_accuracy_guesses(self):
+        xml_data = """<nmaprun><host>
+        <address addr="192.0.2.40" addrtype="ipv4"/>
+        <ports><port protocol="tcp" portid="22"><state state="open"/>
+        <service name="ssh" product="OpenSSH" version="8.9p1"/></port></ports>
+        <os>
+          <osmatch name="Ubuntu 22.04 Linux" accuracy="96">
+            <osclass type="general purpose" vendor="Linux" osfamily="Linux" accuracy="96">
+              <cpe>cpe:/o:linux:linux_kernel:5</cpe>
+            </osclass>
+          </osmatch>
+          <osmatch name="Microsoft Windows 10" accuracy="40">
+            <osclass type="general purpose" vendor="Microsoft" osfamily="Windows" accuracy="40">
+              <cpe>cpe:/o:microsoft:windows:10</cpe>
+            </osclass>
+          </osmatch>
+        </os>
+        </host></nmaprun>"""
+        svc = parse_nmap_xml(xml_data)[0]
+        self.assertEqual(svc.raw["platform_cpes"], ["cpe:2.3:o:linux:linux_kernel:5:*:*:*:*:*:*:*"])
+        self.assertEqual(len(svc.raw["os_matches"]), 2)
+        self.assertEqual(svc.raw["os_matches"][0]["name"], "Ubuntu 22.04 Linux")
+
 
 if __name__ == "__main__":
     unittest.main()

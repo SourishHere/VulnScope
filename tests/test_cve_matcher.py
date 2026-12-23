@@ -496,6 +496,335 @@ class TestCVEAttributionAndNVDIntegration(unittest.TestCase):
         self.assertTrue(any(f.rule_id == "NET-FTP-001" for f in findings))
         self.assertEqual(len(ctx.get("nvd_errors", [])), 1)
 
+    @patch("intel.nvd_client.urllib.request.urlopen")
+    def test_nvd_persistent_cache_reload_with_new_client_instance(self, mock_urlopen):
+        sample_payload = json.loads(SAMPLE_CVES_PATH.read_text(encoding="utf-8"))
+        vsftpd_only = {"vulnerabilities": [sample_payload["vulnerabilities"][0]]}
+
+        resp = MagicMock()
+        resp.read.return_value = json.dumps(vsftpd_only).encode("utf-8")
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = False
+        mock_urlopen.return_value = resp
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_file = Path(tmpdir) / "persisted_cache.json"
+            cpe = "cpe:2.3:a:vsftpd_project:vsftpd:2.3.4:*:*:*:*:*:*:*"
+
+            client1 = NVDClient(cache_path=cache_file)
+            first = client1.fetch_cves_for_cpe(cpe)
+
+            client2 = NVDClient(cache_path=cache_file)
+            reloaded = client2.fetch_cves_for_cpe(cpe)
+
+            self.assertEqual(len(first), 1)
+            self.assertEqual(reloaded, first)
+            mock_urlopen.assert_called_once()
+
+
+class TestPostReviewRegressionCases(unittest.TestCase):
+    def test_unrelated_application_and_library_cpes_not_assigned_to_primary_app(self):
+        unrelated_app_svc = Service(
+            name="http",
+            port=8080,
+            state="open",
+            product="CustomApp",
+            version="1.2",
+            normalized_cpes=["cpe:2.3:a:othervendor:otherapp:4.0:*:*:*:*:*:*:*"],
+        )
+        comps, _ = extract_service_components(unrelated_app_svc)
+        app_comp = next(c for c in comps if c.role == "application")
+        self.assertEqual(app_comp.product, "CustomApp")
+        self.assertIsNone(app_comp.cpe)
+        self.assertEqual(app_comp.identification_status, "Partial")
+
+        unrelated_cve = {
+            "id": "CVE-2099-2001",
+            "cvss_score": 8.0,
+            "severity": "High",
+            "cvss_severity": "High",
+            "configurations": [
+                {
+                    "nodes": [
+                        {
+                            "operator": "OR",
+                            "cpeMatch": [
+                                {"vulnerable": True, "criteria": "cpe:2.3:a:othervendor:otherapp:4.0:*:*:*:*:*:*:*"}
+                            ],
+                        }
+                    ]
+                }
+            ],
+        }
+        findings = AssessmentEngine().assess(
+            [unrelated_app_svc],
+            context={"cve_matcher": CVEMatcher(records=[unrelated_cve])},
+        )
+        self.assertTrue(
+            all(f.component != "CustomApp" for f in findings if f.rule_id == "CVE-MATCH-001")
+        )
+
+        unrelated_lib_svc = Service(
+            name="http",
+            port=8081,
+            state="open",
+            product="Werkzeug httpd",
+            version="3.1.9",
+            normalized_cpes=["cpe:2.3:a:zlib:zlib:1.2.11:*:*:*:*:*:*:*"],
+        )
+        lib_comps, _ = extract_service_components(unrelated_lib_svc)
+        wz_comp = next(c for c in lib_comps if c.role == "application")
+        self.assertIsNone(wz_comp.cpe)
+        self.assertEqual(wz_comp.identification_status, "Partial")
+
+    def test_escaped_cpe_attributes_parsed_cleanly_in_component_extractor(self):
+        svc = Service(
+            name="http",
+            port=8443,
+            state="open",
+            product="Web:Server",
+            version="1:2",
+            normalized_cpes=[r"cpe:2.3:a:acme\:corp:web\:server:1\:2:sp1:*:*:*:*:*:*"],
+        )
+        comps, prod_status = extract_service_components(svc)
+        app_comp = next(c for c in comps if c.role == "application")
+        self.assertEqual(prod_status, "Identified")
+        self.assertEqual(app_comp.vendor, "acme:corp")
+        self.assertEqual(app_comp.cpe, r"cpe:2.3:a:acme\:corp:web\:server:1\:2:sp1:*:*:*:*:*:*")
+
+    def test_version_update_matching_within_ranges(self):
+        crit = {
+            "vulnerable": True,
+            "criteria": "cpe:2.3:a:vendor:app:*:sp1:*:*:*:*:*:*",
+            "versionStartIncluding": "2.0",
+            "versionEndExcluding": "2.5",
+        }
+        matched = evaluate_cpe_match("cpe:2.3:a:vendor:app:2.1:sp1:*:*:*:*:*:*", crit)
+        mismatch_upd = evaluate_cpe_match("cpe:2.3:a:vendor:app:2.1:sp2:*:*:*:*:*:*", crit)
+        unknown_upd = evaluate_cpe_match("cpe:2.3:a:vendor:app:2.1:*:*:*:*:*:*:*", crit)
+
+        self.assertEqual(matched["status"], "Potential")
+        self.assertEqual(mismatch_upd["status"], "Not Applicable")
+        self.assertEqual(unknown_upd["status"], "Potential")
+        self.assertIn("update='sp1' not verified", unknown_upd["platform_condition"])
+
+    def test_banner_alone_does_not_prove_host_os_for_vulnerable_false_os_condition(self):
+        win_only = {
+            "id": "CVE-2099-3001",
+            "cvss_score": 7.5,
+            "severity": "High",
+            "cvss_severity": "High",
+            "configurations": [
+                {
+                    "operator": "AND",
+                    "nodes": [
+                        {
+                            "operator": "OR",
+                            "cpeMatch": [
+                                {"vulnerable": True, "criteria": "cpe:2.3:a:openbsd:openssh:8.9p1:*:*:*:*:*:*:*"}
+                            ],
+                        },
+                        {
+                            "operator": "OR",
+                            "cpeMatch": [
+                                {"vulnerable": False, "criteria": "cpe:2.3:o:microsoft:windows:-:*:*:*:*:*:*:*"}
+                            ],
+                        },
+                    ],
+                }
+            ],
+        }
+        banner_only_svc = Service(
+            name="ssh",
+            port=22,
+            state="open",
+            product="OpenSSH",
+            version="8.9p1",
+            extrainfo="Ubuntu Linux",
+            raw={"host": "192.0.2.50", "protocol": "tcp"},
+            normalized_cpes=["cpe:2.3:a:openbsd:openssh:8.9p1:*:*:*:*:*:*:*"],
+        )
+        matcher = CVEMatcher(records=[win_only])
+        res_banner_only = matcher.match_service(banner_only_svc)
+        self.assertEqual(len(res_banner_only), 1)
+        self.assertEqual(res_banner_only[0].applicability_status, "Potential")
+
+        with_linux_os = Service(
+            name="ssh",
+            port=22,
+            state="open",
+            product="OpenSSH",
+            version="8.9p1",
+            raw={
+                "host": "192.0.2.50",
+                "protocol": "tcp",
+                "platform_cpes": ["cpe:2.3:o:linux:linux_kernel:5.15:*:*:*:*:*:*:*"],
+            },
+            normalized_cpes=["cpe:2.3:a:openbsd:openssh:8.9p1:*:*:*:*:*:*:*"],
+        )
+        self.assertEqual(matcher.match_service(with_linux_os), [])
+
+        with_win_os = Service(
+            name="ssh",
+            port=22,
+            state="open",
+            product="OpenSSH",
+            version="8.9p1",
+            raw={
+                "host": "192.0.2.51",
+                "protocol": "tcp",
+                "platform_cpes": ["cpe:2.3:o:microsoft:windows:10:*:*:*:*:*:*:*"],
+            },
+            normalized_cpes=["cpe:2.3:a:openbsd:openssh:8.9p1:*:*:*:*:*:*:*"],
+        )
+        res_win = matcher.match_service(with_win_os)
+        self.assertEqual(len(res_win), 1)
+        self.assertEqual(res_win[0].applicability_status, "Confirmed")
+
+    def test_supporting_software_multiple_nested_and_negated_configurations(self):
+        app_cpe = "cpe:2.3:a:palletsprojects:werkzeug:2.2.2:*:*:*:*:*:*:*"
+        py_ok = "cpe:2.3:a:python:python:3.9.6:*:*:*:*:*:*:*"
+        py_new = "cpe:2.3:a:python:python:3.11.2:*:*:*:*:*:*:*"
+        ssl_ok = "cpe:2.3:a:openssl:openssl:1.1.1k:*:*:*:*:*:*:*"
+
+        single_sw_record = {
+            "id": "CVE-2099-4001",
+            "configurations": [
+                {
+                    "operator": "AND",
+                    "nodes": [
+                        {"operator": "OR", "cpeMatch": [{"vulnerable": True, "criteria": app_cpe}]},
+                        {
+                            "operator": "OR",
+                            "cpeMatch": [
+                                {
+                                    "vulnerable": False,
+                                    "criteria": "cpe:2.3:a:python:python:*:*:*:*:*:*:*:*",
+                                    "versionEndExcluding": "3.10.0",
+                                }
+                            ],
+                        },
+                    ],
+                }
+            ],
+        }
+        self.assertEqual(
+            evaluate_nvd_configurations(single_sw_record, app_cpe, supporting_cpes=[app_cpe, py_ok])["status"],
+            "Confirmed",
+        )
+        self.assertEqual(
+            evaluate_nvd_configurations(single_sw_record, app_cpe, supporting_cpes=[app_cpe, py_new])["status"],
+            "Not Applicable",
+        )
+        self.assertEqual(
+            evaluate_nvd_configurations(single_sw_record, app_cpe, supporting_cpes=[app_cpe])["status"],
+            "Potential",
+        )
+
+        multi_sw_record = {
+            "id": "CVE-2099-4002",
+            "configurations": [
+                {
+                    "operator": "AND",
+                    "nodes": [
+                        {"operator": "OR", "cpeMatch": [{"vulnerable": True, "criteria": app_cpe}]},
+                        {
+                            "operator": "AND",
+                            "cpeMatch": [
+                                {"vulnerable": False, "criteria": py_ok},
+                                {"vulnerable": False, "criteria": ssl_ok},
+                            ],
+                        },
+                    ],
+                }
+            ],
+        }
+        self.assertEqual(
+            evaluate_nvd_configurations(multi_sw_record, app_cpe, supporting_cpes=[app_cpe, py_ok, ssl_ok])["status"],
+            "Confirmed",
+        )
+        self.assertEqual(
+            evaluate_nvd_configurations(multi_sw_record, app_cpe, supporting_cpes=[app_cpe, py_ok])["status"],
+            "Potential",
+        )
+
+        nested_record = {
+            "id": "CVE-2099-4003",
+            "configurations": [
+                {
+                    "operator": "AND",
+                    "nodes": [
+                        {"operator": "OR", "cpeMatch": [{"vulnerable": True, "criteria": app_cpe}]},
+                        {
+                            "operator": "OR",
+                            "nodes": [
+                                {
+                                    "operator": "AND",
+                                    "cpeMatch": [
+                                        {"vulnerable": False, "criteria": py_ok},
+                                        {"vulnerable": False, "criteria": ssl_ok},
+                                    ],
+                                },
+                                {
+                                    "operator": "OR",
+                                    "cpeMatch": [
+                                        {"vulnerable": False, "criteria": "cpe:2.3:a:pypy:pypy:7.3:*:*:*:*:*:*:*"}
+                                    ],
+                                },
+                            ],
+                        },
+                    ],
+                }
+            ],
+        }
+        self.assertEqual(
+            evaluate_nvd_configurations(nested_record, app_cpe, supporting_cpes=[app_cpe, py_ok, ssl_ok])["status"],
+            "Confirmed",
+        )
+        self.assertEqual(
+            evaluate_nvd_configurations(nested_record, app_cpe, supporting_cpes=[app_cpe, py_new, ssl_ok])["status"],
+            "Potential",
+        )
+
+        negated_record = {
+            "id": "CVE-2099-4004",
+            "configurations": [
+                {
+                    "operator": "AND",
+                    "nodes": [
+                        {"operator": "OR", "cpeMatch": [{"vulnerable": True, "criteria": app_cpe}]},
+                        {
+                            "operator": "OR",
+                            "negate": True,
+                            "cpeMatch": [
+                                {"vulnerable": False, "criteria": "cpe:2.3:o:microsoft:windows:-:*:*:*:*:*:*:*"}
+                            ],
+                        },
+                    ],
+                }
+            ],
+        }
+        self.assertEqual(
+            evaluate_nvd_configurations(
+                negated_record,
+                app_cpe,
+                platform_cpes=["cpe:2.3:o:linux:linux_kernel:5.15:*:*:*:*:*:*:*"],
+            )["status"],
+            "Confirmed",
+        )
+        self.assertEqual(
+            evaluate_nvd_configurations(
+                negated_record,
+                app_cpe,
+                platform_cpes=["cpe:2.3:o:microsoft:windows:10:*:*:*:*:*:*:*"],
+            )["status"],
+            "Not Applicable",
+        )
+        self.assertEqual(
+            evaluate_nvd_configurations(negated_record, app_cpe)["status"],
+            "Potential",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

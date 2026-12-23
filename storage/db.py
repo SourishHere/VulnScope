@@ -13,6 +13,8 @@ from scanner.component_extractor import extract_service_components
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "vulnscope.db"
 
+CURRENT_MATCHER_VERSION = "2.0"
+
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS assessments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -24,7 +26,8 @@ CREATE TABLE IF NOT EXISTS assessments (
     total_services INTEGER NOT NULL,
     total_findings INTEGER NOT NULL,
     severity_counts_json TEXT NOT NULL,
-    risk_summary_json TEXT NOT NULL
+    risk_summary_json TEXT NOT NULL,
+    matcher_version TEXT NOT NULL DEFAULT '2.0'
 );
 
 CREATE TABLE IF NOT EXISTS services (
@@ -76,6 +79,10 @@ CREATE TABLE IF NOT EXISTS findings (
 );
 """
 
+_ASSESSMENT_MIGRATIONS = {
+    "matcher_version": "TEXT NOT NULL DEFAULT 'legacy'",
+}
+
 _SERVICE_MIGRATIONS = {
     "components_json": "TEXT NOT NULL DEFAULT '[]'",
     "product_identification": "TEXT NOT NULL DEFAULT 'Identified'",
@@ -86,7 +93,7 @@ _FINDING_MIGRATIONS = {
     "detected_product": "TEXT",
     "detected_version": "TEXT",
     "matched_cpe": "TEXT",
-    "applicability_status": "TEXT NOT NULL DEFAULT 'Confirmed'",
+    "applicability_status": "TEXT NOT NULL DEFAULT 'Unverified'",
     "cvss_severity": "TEXT",
     "risk_level": "TEXT",
     "evidence_details_json": "TEXT NOT NULL DEFAULT '{}'",
@@ -108,17 +115,42 @@ class AssessmentStore:
         conn.execute("PRAGMA foreign_keys = ON;")
         return conn
 
-    def _ensure_columns(self, conn: sqlite3.Connection, table: str, migrations: dict[str, str]) -> None:
+    def _ensure_columns(self, conn: sqlite3.Connection, table: str, migrations: dict[str, str]) -> set[str]:
         existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        added: set[str] = set()
         for col, col_def in migrations.items():
             if col not in existing:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_def}")
+                added.add(col)
+        return added
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
             conn.executescript(_SCHEMA_SQL)
+            added_assessment_cols = self._ensure_columns(conn, "assessments", _ASSESSMENT_MIGRATIONS)
             self._ensure_columns(conn, "services", _SERVICE_MIGRATIONS)
-            self._ensure_columns(conn, "findings", _FINDING_MIGRATIONS)
+            added_finding_cols = self._ensure_columns(conn, "findings", _FINDING_MIGRATIONS)
+
+            if "applicability_status" in added_finding_cols:
+                conn.execute(
+                    """
+                    UPDATE findings
+                    SET applicability_status = CASE
+                        WHEN needs_manual_verification = 1 THEN 'Needs Verification'
+                        ELSE 'Unverified'
+                    END
+                    """
+                )
+            elif "matcher_version" in added_assessment_cols:
+                conn.execute(
+                    """
+                    UPDATE findings
+                    SET applicability_status = 'Needs Verification'
+                    WHERE needs_manual_verification = 1
+                      AND applicability_status = 'Confirmed'
+                      AND (evidence_details_json IS NULL OR evidence_details_json = '{}')
+                    """
+                )
 
     def save_assessment(
         self,
@@ -128,6 +160,7 @@ class AssessmentStore:
         findings: list[Finding],
         severity_counts: dict[str, int],
         risk_summary: dict[str, Any],
+        matcher_version: str = CURRENT_MATCHER_VERSION,
     ) -> int:
         """Persist an assessment and return its assigned assessment ID."""
         created_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -136,8 +169,9 @@ class AssessmentStore:
                 """
                 INSERT INTO assessments (
                     target, source_mode, created_at, overall_risk, highest_score,
-                    total_services, total_findings, severity_counts_json, risk_summary_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    total_services, total_findings, severity_counts_json, risk_summary_json,
+                    matcher_version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     target,
@@ -149,6 +183,7 @@ class AssessmentStore:
                     len(findings),
                     json.dumps(severity_counts),
                     json.dumps(risk_summary),
+                    matcher_version,
                 ),
             )
             assessment_id = int(cur.lastrowid)
@@ -240,7 +275,7 @@ class AssessmentStore:
                 """
                 SELECT id, target, source_mode, created_at, overall_risk,
                        highest_score, total_services, total_findings,
-                       severity_counts_json, risk_summary_json
+                       severity_counts_json, risk_summary_json, matcher_version
                 FROM assessments
                 ORDER BY id DESC
                 LIMIT ?
@@ -262,6 +297,7 @@ class AssessmentStore:
                     "total_findings": row["total_findings"],
                     "severity_counts": json.loads(row["severity_counts_json"]),
                     "risk_summary": json.loads(row["risk_summary_json"]),
+                    "matcher_version": row["matcher_version"],
                 }
             )
         return results
@@ -273,7 +309,7 @@ class AssessmentStore:
                 """
                 SELECT id, target, source_mode, created_at, overall_risk,
                        highest_score, total_services, total_findings,
-                       severity_counts_json, risk_summary_json
+                       severity_counts_json, risk_summary_json, matcher_version
                 FROM assessments
                 WHERE id = ?
                 """,
@@ -356,7 +392,7 @@ class AssessmentStore:
                 detected_version=f["detected_version"],
                 matched_cpe=f["matched_cpe"],
                 applicability_status=f["applicability_status"] or (
-                    "Needs Verification" if f["needs_manual_verification"] else "Confirmed"
+                    "Needs Verification" if f["needs_manual_verification"] else "Unverified"
                 ),
                 cvss_severity=f["cvss_severity"],
                 risk_level=f["risk_level"],
@@ -376,6 +412,7 @@ class AssessmentStore:
             "total_findings": row["total_findings"],
             "severity_counts": json.loads(row["severity_counts_json"]),
             "risk_summary": json.loads(row["risk_summary_json"]),
+            "matcher_version": row["matcher_version"],
             "services": services,
             "findings": findings,
         }

@@ -99,6 +99,73 @@ class TestAssessmentStore(unittest.TestCase):
             self.assertIn("evidence_details_json", cols)
             self.assertEqual(store.list_assessments(), [])
 
+    def test_migrates_legacy_finding_statuses_and_preserves_evidence_and_timestamps(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            legacy_db = Path(tmpdir) / "legacy_populated.db"
+            with sqlite3.connect(str(legacy_db)) as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE assessments (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        target TEXT NOT NULL, source_mode TEXT NOT NULL, created_at TEXT NOT NULL,
+                        overall_risk TEXT NOT NULL, highest_score REAL NOT NULL,
+                        total_services INTEGER NOT NULL, total_findings INTEGER NOT NULL,
+                        severity_counts_json TEXT NOT NULL, risk_summary_json TEXT NOT NULL
+                    );
+                    CREATE TABLE services (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, assessment_id INTEGER NOT NULL,
+                        host TEXT, port INTEGER NOT NULL, protocol TEXT NOT NULL,
+                        state TEXT NOT NULL, name TEXT NOT NULL, product TEXT, version TEXT,
+                        extrainfo TEXT, cpes_json TEXT NOT NULL, normalized_cpes_json TEXT NOT NULL
+                    );
+                    CREATE TABLE findings (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, assessment_id INTEGER NOT NULL,
+                        host TEXT, port INTEGER, rule_id TEXT NOT NULL, title TEXT NOT NULL,
+                        category TEXT NOT NULL, severity TEXT NOT NULL, confidence TEXT NOT NULL,
+                        cve TEXT, cvss_score REAL, risk_score REAL, priority TEXT,
+                        needs_manual_verification INTEGER NOT NULL, evidence TEXT NOT NULL,
+                        description TEXT NOT NULL, recommendation TEXT NOT NULL, risk_factors_json TEXT NOT NULL
+                    );
+                    INSERT INTO assessments (
+                        target, source_mode, created_at, overall_risk, highest_score,
+                        total_services, total_findings, severity_counts_json, risk_summary_json
+                    ) VALUES (
+                        '192.0.2.10', 'nmap', '2025-01-01T00:00:00Z', 'Medium', 42.0,
+                        1, 2, '{"Critical":0,"High":0,"Medium":1,"Low":0,"Info":1}', '{"overall_risk":"Medium","highest_score":42.0}'
+                    );
+                    INSERT INTO findings (
+                        assessment_id, host, port, rule_id, title, category, severity, confidence,
+                        cve, cvss_score, risk_score, priority, needs_manual_verification,
+                        evidence, description, recommendation, risk_factors_json
+                    ) VALUES
+                    (1, '192.0.2.10', 21, 'NET-FTP-001', 'FTP Exposure', 'Network', 'Medium', 'Medium',
+                     NULL, NULL, 42.0, 'P3 (Medium)', 1, 'FTP banner observed', 'desc', 'rec', '{}'),
+                    (1, '192.0.2.10', 22, 'NET-SSH-INFO', 'SSH Info', 'Network', 'Info', 'High',
+                     NULL, NULL, 10.0, 'Info', 0, 'SSH banner observed', 'desc', 'rec', '{}');
+                    """
+                )
+
+            store = AssessmentStore(legacy_db)
+            loaded = store.get_assessment(1)
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded["created_at"], "2025-01-01T00:00:00Z")
+            self.assertEqual(loaded["matcher_version"], "legacy")
+            by_rule = {f.rule_id: f for f in loaded["findings"]}
+            self.assertEqual(by_rule["NET-FTP-001"].applicability_status, "Needs Verification")
+            self.assertEqual(by_rule["NET-FTP-001"].evidence, "FTP banner observed")
+            self.assertEqual(by_rule["NET-SSH-INFO"].applicability_status, "Unverified")
+            self.assertEqual(by_rule["NET-SSH-INFO"].evidence, "SSH banner observed")
+
+            new_id = store.save_assessment(
+                target="sample",
+                source_mode="sample",
+                services=[],
+                findings=[],
+                severity_counts={"Critical": 0, "High": 0, "Medium": 0, "Low": 0, "Info": 0},
+                risk_summary={"overall_risk": "Minimal", "highest_score": 0.0},
+            )
+            self.assertEqual(store.get_assessment(new_id)["matcher_version"], "2.0")
+
 
 if __name__ == "__main__":
     unittest.main()

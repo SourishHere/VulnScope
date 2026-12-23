@@ -89,13 +89,13 @@ def _compute_overview(assessments: list[dict[str, Any]]) -> dict[str, Any]:
             status_totals[st] += int(st_counts.get(st, 0))
 
     highest_score = max(float(a.get("highest_score", 0.0)) for a in assessments)
-    if severity_totals["Critical"] > 0 or highest_score >= 80.0:
+    if highest_score >= 80.0:
         overall_risk = "Critical"
-    elif severity_totals["High"] > 0 or highest_score >= 60.0:
+    elif highest_score >= 60.0:
         overall_risk = "High"
-    elif severity_totals["Medium"] > 0 or highest_score >= 35.0:
+    elif highest_score >= 35.0:
         overall_risk = "Medium"
-    elif severity_totals["Low"] > 0 or highest_score >= 15.0:
+    elif highest_score >= 15.0:
         overall_risk = "Low"
     else:
         overall_risk = "Minimal"

@@ -32,11 +32,11 @@ _EMBEDDED_RUNTIME_RE = re.compile(
 )
 
 
+from scanner.cpe import parse_cpe23
+
+
 def _split_cpe_fields(cpe23: str) -> Optional[list[str]]:
-    if not isinstance(cpe23, str) or not cpe23.startswith("cpe:2.3:"):
-        return None
-    parts = cpe23[8:].split(":")
-    return parts if len(parts) == 11 else None
+    return parse_cpe23(cpe23)
 
 
 def _clean_app_version(product: Optional[str], version: Optional[str]) -> tuple[Optional[str], list[tuple[str, str]]]:
@@ -62,13 +62,20 @@ def _clean_app_version(product: Optional[str], version: Optional[str]) -> tuple[
 def _cpe_matches_product(cpe23: str, product_name: Optional[str]) -> bool:
     if not product_name:
         return False
-    parts = _split_cpe_fields(cpe23)
+    parts = parse_cpe23(cpe23)
     if not parts:
         return False
     cpe_vendor = parts[1].lower()
     cpe_product = parts[2].lower()
-    prod_tokens = {tok for tok in re.split(r"[^a-z0-9]+", product_name.lower()) if len(tok) >= 3}
-    return cpe_product in prod_tokens or cpe_vendor in prod_tokens
+    prod_lower = product_name.lower()
+    prod_tokens = {tok for tok in re.split(r"[^a-z0-9]+", prod_lower) if len(tok) >= 3}
+    cpe_prod_norm = re.sub(r"[^a-z0-9]+", "_", cpe_product).strip("_")
+    prod_norm = re.sub(r"[^a-z0-9]+", "_", prod_lower).strip("_")
+    return (
+        cpe_product in prod_tokens
+        or cpe_vendor in prod_tokens
+        or (bool(cpe_prod_norm) and cpe_prod_norm == prod_norm)
+    )
 
 
 def extract_service_components(service: Service) -> tuple[list[SoftwareComponent], str]:
@@ -144,12 +151,10 @@ def extract_service_components(service: Service) -> tuple[list[SoftwareComponent
             if _cpe_matches_product(cpe23, service.product):
                 matched_app_cpe = cpe23
                 break
-        if matched_app_cpe is None and len(remaining_cpes) == 1:
-            matched_app_cpe = remaining_cpes[0]
 
         app_vendor: Optional[str] = None
         if matched_app_cpe:
-            parts = _split_cpe_fields(matched_app_cpe)
+            parts = parse_cpe23(matched_app_cpe)
             if parts and parts[1] not in ("*", "-"):
                 app_vendor = parts[1]
 

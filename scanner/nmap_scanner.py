@@ -106,6 +106,49 @@ def _extract_hostnames(host_elem: ET.Element) -> list[str]:
     return names
 
 
+def _extract_host_os(host_elem: ET.Element) -> tuple[list[str], list[dict[str, Any]]]:
+    """Extract verified Nmap <os> CPEs and OS match descriptions when available."""
+    platform_cpes: list[str] = []
+    seen_cpes: set[str] = set()
+    os_matches: list[dict[str, Any]] = []
+
+    os_elem = host_elem.find("os")
+    if os_elem is None:
+        return platform_cpes, os_matches
+
+    for osmatch in os_elem.findall("osmatch"):
+        name = (osmatch.get("name") or "").strip()
+        acc_raw = osmatch.get("accuracy")
+        try:
+            acc: Optional[int] = int(acc_raw) if acc_raw is not None else None
+        except ValueError:
+            acc = None
+        if name:
+            entry: dict[str, Any] = {"name": name}
+            if acc is not None:
+                entry["accuracy"] = acc
+            os_matches.append(entry)
+
+        if acc is not None and acc < 80:
+            continue
+
+        for cpe_elem in osmatch.findall(".//cpe"):
+            raw_cpe = (cpe_elem.text or "").strip()
+            norm = normalize_cpe(raw_cpe) if raw_cpe else None
+            if norm and norm.startswith(("cpe:2.3:o:", "cpe:2.3:h:")) and norm not in seen_cpes:
+                seen_cpes.add(norm)
+                platform_cpes.append(norm)
+
+    for cpe_elem in os_elem.findall("./cpe") + os_elem.findall("./osclass/cpe"):
+        raw_cpe = (cpe_elem.text or "").strip()
+        norm = normalize_cpe(raw_cpe) if raw_cpe else None
+        if norm and norm.startswith(("cpe:2.3:o:", "cpe:2.3:h:")) and norm not in seen_cpes:
+            seen_cpes.add(norm)
+            platform_cpes.append(norm)
+
+    return platform_cpes, os_matches
+
+
 def parse_nmap_xml(xml_data: str) -> list[Service]:
     """Parse Nmap XML output into Service records for open ports only.
 
@@ -129,6 +172,7 @@ def parse_nmap_xml(xml_data: str) -> list[Service]:
     for host_elem in root.findall("host"):
         host_ip, addr_type = _extract_host_address(host_elem)
         hostnames = _extract_hostnames(host_elem)
+        platform_cpes, os_matches = _extract_host_os(host_elem)
 
         for port_elem in host_elem.findall("./ports/port"):
             state_elem = port_elem.find("state")
@@ -178,6 +222,10 @@ def parse_nmap_xml(xml_data: str) -> list[Service]:
                 raw["addrtype"] = addr_type
             if hostnames:
                 raw["hostnames"] = hostnames
+            if platform_cpes:
+                raw["platform_cpes"] = list(platform_cpes)
+            if os_matches:
+                raw["os_matches"] = list(os_matches)
             if state_elem is not None and state_elem.get("reason"):
                 raw["reason"] = state_elem.get("reason")
             if svc_elem is not None:

@@ -104,6 +104,57 @@ class TestDashboard(unittest.TestCase):
         self.assertEqual(del_resp.status_code, 200)
         self.assertEqual(self.client.get(f"/assessment/{self.aid}").status_code, 404)
 
+    def test_overview_overall_risk_uses_calculated_risk_not_raw_cvss_severity(self):
+        from dashboard.app import _compute_overview
+        from engine.models import Finding, Service
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "risk_sep.db"
+            store = AssessmentStore(db_path)
+            svc = Service(name="http", port=5001, state="open", product="Werkzeug httpd", version="3.1.9")
+            finding = Finding(
+                title="CVE-2007-4559 affecting Python runtime",
+                category="Vulnerability (CVE)",
+                severity="Critical",
+                cvss_severity="Critical",
+                confidence="Medium",
+                port=5001,
+                host="127.0.0.1",
+                cve="CVE-2007-4559",
+                cvss_score=9.8,
+                risk_score=46.6,
+                risk_level="Medium",
+                priority="P3 (Medium)",
+                applicability_status="Potential",
+                needs_manual_verification=True,
+                evidence="Python CPE matched",
+                description="desc",
+                recommendation="rec",
+            )
+            aid = store.save_assessment(
+                target="127.0.0.1",
+                source_mode="nmap",
+                services=[svc],
+                findings=[finding],
+                severity_counts={"Critical": 1, "High": 0, "Medium": 0, "Low": 0, "Info": 0},
+                risk_summary={
+                    "overall_risk": "Medium",
+                    "highest_score": 46.6,
+                    "status_counts": {"Potential": 1},
+                },
+            )
+            overview = _compute_overview(store.list_assessments())
+            self.assertEqual(overview["overall_risk"], "Medium")
+            self.assertEqual(overview["highest_score"], 46.6)
+            self.assertEqual(overview["severity_totals"]["Critical"], 1)
+
+            client = create_app(db_path).test_client()
+            home = client.get("/")
+            self.assertEqual(home.status_code, 200)
+            self.assertIn(b'Overall: <span class="pill sev-medium">Medium</span>', home.data)
+            self.assertIn(b"46.6", home.data)
+            self.assertEqual(client.get(f"/api/assessments/{aid}").status_code, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,7 +9,7 @@ from typing import Any, Optional
 from engine.models import Service, SoftwareComponent
 from intel.nvd_client import NVDClient
 from scanner.component_extractor import resolve_components
-from scanner.cpe import normalize_cpe
+from scanner.cpe import normalize_cpe, parse_cpe23
 
 _VERSION_TOKEN_RE = re.compile(r"\d+|[A-Za-z]+")
 _PRERELEASE_TAGS = {"a", "alpha", "b", "beta", "dev", "pre", "rc"}
@@ -64,33 +64,6 @@ class CVEMatch:
     needs_manual_verification: bool = True
     references: list[str] = field(default_factory=list)
     evidence_details: dict[str, Any] = field(default_factory=dict)
-
-
-def parse_cpe23(cpe: str) -> Optional[list[str]]:
-    """Split a CPE 2.3 formatted string into its 11 unescaped attributes."""
-    if not isinstance(cpe, str) or not cpe.startswith("cpe:2.3:"):
-        return None
-    body = cpe[8:]
-    fields: list[str] = []
-    current: list[str] = []
-    escaped = False
-    for ch in body:
-        if escaped:
-            current.append(ch)
-            escaped = False
-        elif ch == "\\":
-            escaped = True
-        elif ch == ":":
-            fields.append("".join(current))
-            current = []
-        else:
-            current.append(ch)
-    if escaped:
-        return None
-    fields.append("".join(current))
-    if len(fields) != 11:
-        return None
-    return fields
 
 
 def _version_key(version: str) -> list[tuple[int, Any]]:
@@ -155,23 +128,37 @@ def _describe_version_range(match: dict[str, Any], crit_ver: str, crit_upd: str)
 
 
 def _infer_platform_tokens(service: Optional[Service], context: Optional[dict[str, Any]]) -> set[str]:
+    """Collect verified host OS/platform tokens; never infer host OS from app banners."""
     tokens: set[str] = set()
     parts: list[str] = []
     if service is not None:
-        if service.extrainfo:
-            parts.append(service.extrainfo)
-        if service.version:
-            parts.append(service.version)
         for cpe in service.normalized_cpes:
-            parts.append(cpe)
+            if cpe.startswith(("cpe:2.3:o:", "cpe:2.3:h:")):
+                parts.append(cpe)
         if isinstance(service.raw, dict):
             for pc in service.raw.get("platform_cpes", []) or []:
                 parts.append(str(pc))
+            for osm in service.raw.get("os_matches", []) or []:
+                if isinstance(osm, dict):
+                    acc = osm.get("accuracy")
+                    try:
+                        acc_val = int(acc) if acc is not None else 100
+                    except (TypeError, ValueError):
+                        acc_val = 0
+                    if acc_val >= 80 and osm.get("name"):
+                        parts.append(str(osm["name"]))
+                elif isinstance(osm, str):
+                    parts.append(osm)
     if isinstance(context, dict):
         if context.get("platform"):
             parts.append(str(context["platform"]))
         for pc in context.get("platform_cpes", []) or []:
             parts.append(str(pc))
+        for osm in context.get("os_matches", []) or []:
+            if isinstance(osm, dict) and osm.get("name"):
+                parts.append(str(osm["name"]))
+            elif isinstance(osm, str):
+                parts.append(osm)
     text = " ".join(parts).lower()
     for name in ("ubuntu", "debian", "linux", "rhel", "centos", "alpine", "windows", "macos", "darwin", "freebsd"):
         if name in text:
@@ -412,6 +399,21 @@ def evaluate_cpe_match(
         }
 
     # Range-bounded evaluation
+    if _is_concrete(crit_upd):
+        if _is_concrete(svc_upd):
+            if svc_upd.lower() != crit_upd.lower():
+                return {
+                    "status": "Not Applicable",
+                    "criteria": criteria,
+                    "version_range": range_desc,
+                    "version_comparison": f"update mismatch: {svc_upd} != {crit_upd}",
+                    "platform_condition": "N/A",
+                    "reason": f"CPE update mismatch: '{svc_upd}' != '{crit_upd}'.",
+                    "is_exact": False,
+                }
+        else:
+            attr_unverified_reasons.append(f"update='{crit_upd}' not verified")
+
     v_start_inc = match.get("versionStartIncluding")
     v_start_exc = match.get("versionStartExcluding")
     v_end_inc = match.get("versionEndIncluding")
@@ -462,7 +464,7 @@ def evaluate_cpe_match(
     uncertainty_reasons = list(attr_unverified_reasons)
     if has_distro_tag:
         uncertainty_reasons.append("distro package backports not verified")
-    if not _is_concrete(crit_ver):
+    if not _is_concrete(crit_ver) and not allow_non_vulnerable_node:
         uncertainty_reasons.append("matched via banner version within wildcard CPE range")
 
     if uncertainty_reasons:
@@ -584,8 +586,10 @@ def _evaluate_platform_entry(
             "is_exact": False,
         }
 
+    crit_part, crit_vendor, crit_product = crit_parts[:3]
+
     if platform_cpes:
-        evals = [
+        all_evals = [
             evaluate_cpe_match(
                 pc,
                 match,
@@ -594,11 +598,55 @@ def _evaluate_platform_entry(
             )
             for pc in platform_cpes
         ]
-        return _combine_or(evals)
+        product_matched = [
+            ev for ev in all_evals
+            if ev.get("version_comparison") not in ("Product mismatch", "Part mismatch")
+        ]
+        if product_matched:
+            return _combine_or(product_matched)
 
-    # No OS/hardware CPE in scan data: check for clear OS contradiction from banner hints.
-    crit_vendor = crit_parts[1].lower()
-    crit_product = crit_parts[2].lower()
+        if _platform_contradicts(f"{crit_vendor} {crit_product}", platform_tokens):
+            return {
+                "status": "Not Applicable",
+                "criteria": criteria,
+                "version_range": "",
+                "version_comparison": "Platform mismatch",
+                "platform_condition": f"Mismatch with required {criteria}",
+                "reason": f"Detected OS/platform contradicts required platform '{criteria}'.",
+                "is_exact": False,
+            }
+
+        for pc in platform_cpes:
+            pc_parts = parse_cpe23(pc)
+            if not pc_parts:
+                continue
+            if crit_part == "h" and pc_parts[0] == "h":
+                return {
+                    "status": "Not Applicable",
+                    "criteria": criteria,
+                    "version_range": "",
+                    "version_comparison": "Hardware platform mismatch",
+                    "platform_condition": f"Mismatch with required {criteria}",
+                    "reason": f"Detected hardware '{pc}' does not match '{criteria}'.",
+                    "is_exact": False,
+                }
+            if (
+                crit_part == "o"
+                and pc_parts[0] == "o"
+                and crit_product.lower() != "linux_kernel"
+                and pc_parts[2].lower() != "linux_kernel"
+            ):
+                return {
+                    "status": "Not Applicable",
+                    "criteria": criteria,
+                    "version_range": "",
+                    "version_comparison": "Platform mismatch",
+                    "platform_condition": f"Mismatch with required {criteria}",
+                    "reason": f"Detected OS '{pc}' does not match required '{criteria}'.",
+                    "is_exact": False,
+                }
+
+    # No matching OS/hardware CPE in scan data: check explicit host OS token contradiction.
     if _platform_contradicts(f"{crit_vendor} {crit_product}", platform_tokens):
         return {
             "status": "Not Applicable",
@@ -621,10 +669,98 @@ def _evaluate_platform_entry(
     }
 
 
+def _evaluate_supporting_software_entry(
+    match: dict[str, Any],
+    supporting_cpes: list[str],
+    platform_tokens: set[str],
+    has_distro_tag: bool,
+) -> dict[str, Any]:
+    criteria = match.get("criteria", "")
+    crit_parts = parse_cpe23(criteria)
+    if crit_parts is None:
+        return {
+            "status": "Unsupported",
+            "criteria": criteria,
+            "version_range": "",
+            "version_comparison": "Malformed supporting software CPE",
+            "platform_condition": "Unsupported",
+            "reason": f"Unsupported supporting software criterion '{criteria}'.",
+            "is_exact": False,
+        }
+
+    if supporting_cpes:
+        all_evals = [
+            evaluate_cpe_match(
+                sc,
+                match,
+                platform_tokens=platform_tokens,
+                has_distro_tag=has_distro_tag,
+                allow_non_vulnerable_node=True,
+            )
+            for sc in supporting_cpes
+        ]
+        product_matched = [
+            ev for ev in all_evals
+            if ev.get("version_comparison") not in ("Product mismatch", "Part mismatch")
+        ]
+        if product_matched:
+            return _combine_or(product_matched)
+
+    return {
+        "status": "Potential",
+        "criteria": criteria,
+        "version_range": _describe_version_range(match, crit_parts[3], crit_parts[4]),
+        "version_comparison": "Supporting component not present in scan",
+        "platform_condition": f"Requires supporting software {criteria} (not verified)",
+        "reason": f"Supporting software condition '{criteria}' could not be verified from scan.",
+        "is_exact": False,
+    }
+
+
+def _evaluate_non_vulnerable_entry(
+    match: dict[str, Any],
+    component_cpe: str,
+    *,
+    supporting_cpes: list[str],
+    platform_cpes: list[str],
+    platform_tokens: set[str],
+    has_distro_tag: bool,
+) -> dict[str, Any]:
+    criteria = match.get("criteria", "")
+    crit_parts = parse_cpe23(criteria)
+    if crit_parts is None:
+        return {
+            "status": "Unsupported",
+            "criteria": criteria,
+            "version_range": "",
+            "version_comparison": "Malformed CPE",
+            "platform_condition": "Unsupported",
+            "reason": f"Unsupported non-vulnerable criterion '{criteria}'.",
+            "is_exact": False,
+        }
+
+    crit_part = crit_parts[0]
+    if crit_part in ("o", "h"):
+        return _evaluate_platform_entry(match, platform_cpes, platform_tokens)
+
+    candidates = list(supporting_cpes)
+    if component_cpe and component_cpe not in candidates and not component_cpe.startswith(("cpe:2.3:o:", "cpe:2.3:h:")):
+        candidates.append(component_cpe)
+
+    if crit_part == "*":
+        sw_res = _evaluate_supporting_software_entry(match, candidates, platform_tokens, has_distro_tag)
+        if sw_res["status"] != "Potential" or sw_res.get("version_comparison") != "Supporting component not present in scan":
+            return sw_res
+        return _evaluate_platform_entry(match, platform_cpes, platform_tokens)
+
+    return _evaluate_supporting_software_entry(match, candidates, platform_tokens, has_distro_tag)
+
+
 def _evaluate_node(
     node: dict[str, Any],
     component_cpe: str,
     *,
+    supporting_cpes: list[str],
     platform_cpes: list[str],
     platform_tokens: set[str],
     has_distro_tag: bool,
@@ -646,7 +782,14 @@ def _evaluate_node(
     for item in node.get("cpeMatch", []):
         if item.get("vulnerable") is False:
             child_results.append(
-                _evaluate_platform_entry(item, platform_cpes, platform_tokens)
+                _evaluate_non_vulnerable_entry(
+                    item,
+                    component_cpe,
+                    supporting_cpes=supporting_cpes,
+                    platform_cpes=platform_cpes,
+                    platform_tokens=platform_tokens,
+                    has_distro_tag=has_distro_tag,
+                )
             )
         else:
             child_results.append(
@@ -663,6 +806,7 @@ def _evaluate_node(
             _evaluate_node(
                 subnode,
                 component_cpe,
+                supporting_cpes=supporting_cpes,
                 platform_cpes=platform_cpes,
                 platform_tokens=platform_tokens,
                 has_distro_tag=has_distro_tag,
@@ -684,13 +828,17 @@ def evaluate_nvd_configurations(
     record: dict[str, Any],
     component_cpe: str,
     *,
+    supporting_cpes: Optional[list[str]] = None,
     platform_cpes: Optional[list[str]] = None,
     platform_tokens: Optional[set[str]] = None,
     has_distro_tag: bool = False,
 ) -> dict[str, Any]:
     """Evaluate a CVE record's NVD configurations (or fallback cpe_matches) against component_cpe."""
+    s_cpes = list(supporting_cpes or [])
     p_cpes = list(platform_cpes or [])
     p_tokens = set(platform_tokens or set())
+    if p_cpes:
+        p_tokens |= _infer_platform_tokens(None, {"platform_cpes": p_cpes})
 
     configs = record.get("configurations")
     if configs:
@@ -732,6 +880,7 @@ def evaluate_nvd_configurations(
                 _evaluate_node(
                     n,
                     component_cpe,
+                    supporting_cpes=s_cpes,
                     platform_cpes=p_cpes,
                     platform_tokens=p_tokens,
                     has_distro_tag=has_distro_tag,
@@ -817,6 +966,7 @@ class CVEMatcher:
         *,
         service: Optional[Service] = None,
         context: Optional[dict[str, Any]] = None,
+        supporting_cpes: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         """Evaluate a single CVE record against a specific SoftwareComponent."""
         if not component.cpe:
@@ -832,14 +982,41 @@ class CVEMatcher:
             }
 
         platform_tokens = _infer_platform_tokens(service, context)
-        platform_cpes = [
-            c
-            for c in (
-                (service.normalized_cpes if service else [])
-                + (list(context.get("platform_cpes", [])) if isinstance(context, dict) else [])
-            )
-            if c.startswith(("cpe:2.3:o:", "cpe:2.3:h:"))
-        ]
+        raw_platform_cpes = (
+            list(service.raw.get("platform_cpes", []) or [])
+            if service and isinstance(service.raw, dict)
+            else []
+        )
+        platform_cpes: list[str] = []
+        seen_plat: set[str] = set()
+        for c in (
+            (service.normalized_cpes if service else [])
+            + raw_platform_cpes
+            + (list(context.get("platform_cpes", [])) if isinstance(context, dict) else [])
+        ):
+            if c and c.startswith(("cpe:2.3:o:", "cpe:2.3:h:")) and c not in seen_plat:
+                seen_plat.add(c)
+                platform_cpes.append(c)
+
+        if supporting_cpes is not None:
+            s_cpes = list(supporting_cpes)
+        else:
+            resolved = resolve_components(service, context=context) if service is not None else [component]
+            s_cpes = []
+            seen_supp: set[str] = set()
+            for comp_item in resolved:
+                if comp_item.cpe and not comp_item.cpe.startswith(("cpe:2.3:o:", "cpe:2.3:h:")) and comp_item.cpe not in seen_supp:
+                    seen_supp.add(comp_item.cpe)
+                    s_cpes.append(comp_item.cpe)
+            if component.cpe not in seen_supp and not component.cpe.startswith(("cpe:2.3:o:", "cpe:2.3:h:")):
+                seen_supp.add(component.cpe)
+                s_cpes.append(component.cpe)
+            if isinstance(context, dict):
+                for sc in context.get("supporting_cpes", []) or []:
+                    if sc and sc not in seen_supp:
+                        seen_supp.add(sc)
+                        s_cpes.append(sc)
+
         ctx_text = " ".join(
             p for p in (
                 component.version or "",
@@ -853,6 +1030,7 @@ class CVEMatcher:
         return evaluate_nvd_configurations(
             record,
             component.cpe,
+            supporting_cpes=s_cpes,
             platform_cpes=platform_cpes,
             platform_tokens=platform_tokens,
             has_distro_tag=has_distro_tag,

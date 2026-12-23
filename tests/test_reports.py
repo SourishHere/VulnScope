@@ -2,6 +2,7 @@
 
 import csv
 import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +12,7 @@ from engine.models import Finding, Service
 from reports.report_generator import (
     render_csv_report,
     render_html_report,
+    render_json_report,
     render_markdown_report,
     write_csv_report,
     write_html_report,
@@ -37,9 +39,57 @@ class TestReports(unittest.TestCase):
         csv_text = render_csv_report("192.0.2.10", self.findings)
         rows = list(csv.reader(io.StringIO(csv_text)))
         self.assertEqual(rows[0][0], "Target")
+        self.assertIn("Applicability Status", rows[0])
+        self.assertIn("Component", rows[0])
         self.assertEqual(len(rows), 2)
         self.assertEqual(rows[1][1], "192.0.2.10")
         self.assertEqual(rows[1][3], "NET-TELNET-001")
+        self.assertEqual(rows[1][8], "Confirmed")
+
+    def test_json_report_contains_attribution_and_applicability_fields(self):
+        cve_finding = Finding(
+            title="CVE-2007-4559 affecting Python runtime 3.9.6",
+            category="Known Vulnerability (CVE)",
+            severity="Critical",
+            confidence="Medium",
+            port=5001,
+            evidence="Component: Python runtime",
+            description="tarfile issue",
+            recommendation="Verify",
+            cve="CVE-2007-4559",
+            rule_id="CVE-MATCH-001",
+            needs_manual_verification=True,
+            host="127.0.0.1",
+            cvss_score=9.8,
+            cvss_severity="Critical",
+            risk_score=46.6,
+            risk_level="Medium",
+            priority="P3 (Medium)",
+            component="Python runtime",
+            detected_product="Python",
+            detected_version="3.9.6",
+            matched_cpe="cpe:2.3:a:python:python:3.9.6:*:*:*:*:*:*:*",
+            applicability_status="Potential",
+            evidence_details={"component": "Python runtime", "applicability_status": "Potential"},
+        )
+        payload = json.loads(
+            render_json_report(
+                "127.0.0.1",
+                self.services,
+                [cve_finding],
+                {"Critical": 1, "High": 0, "Medium": 0, "Low": 0, "Info": 0},
+                {"overall_risk": "Medium", "highest_score": 46.6, "status_counts": {"Potential": 1}},
+            )
+        )
+        item = payload["findings"][0]
+        self.assertEqual(item["cve_id"], "CVE-2007-4559")
+        self.assertEqual(item["component"], "Python runtime")
+        self.assertEqual(item["detected_product"], "Python")
+        self.assertEqual(item["detected_version"], "3.9.6")
+        self.assertEqual(item["applicability_status"], "Potential")
+        self.assertEqual(item["cvss_severity"], "Critical")
+        self.assertEqual(item["vulnscope_risk_score"], 46.6)
+        self.assertTrue(item["verification_required"])
 
     def test_html_report_escapes_untrusted_text(self):
         xss_finding = Finding(

@@ -1,4 +1,4 @@
-"""NVD API 2.0 client, local cache, and JSON catalog loader (Milestone 3)."""
+"""NVD API 2.0 client, local cache, and JSON catalog loader (Milestone 3+)."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ _SEVERITY_MAP = {
     "HIGH": "High",
     "MEDIUM": "Medium",
     "LOW": "Low",
+    "NONE": "None",
 }
 
 
@@ -28,7 +29,14 @@ class NVDError(Exception):
 def _normalize_severity(raw_severity: Optional[str]) -> str:
     if not raw_severity:
         return "Info"
-    return _SEVERITY_MAP.get(raw_severity.strip().upper(), "Info")
+    mapped = _SEVERITY_MAP.get(raw_severity.strip().upper(), "Info")
+    return "Info" if mapped == "None" else mapped
+
+
+def _normalize_cvss_severity(raw_severity: Optional[str]) -> str:
+    if not raw_severity:
+        return "Unknown"
+    return _SEVERITY_MAP.get(raw_severity.strip().upper(), "Unknown")
 
 
 def _extract_english_description(cve_obj: dict[str, Any]) -> str:
@@ -41,28 +49,26 @@ def _extract_english_description(cve_obj: dict[str, Any]) -> str:
     return "No description provided by NVD."
 
 
-def _extract_cvss(metrics: dict[str, Any]) -> tuple[Optional[float], str, Optional[str]]:
-    """Extract (baseScore, normalized_severity, vectorString) preferring CVSS v3.1."""
+def _extract_cvss(metrics: dict[str, Any]) -> tuple[Optional[float], str, str, Optional[str]]:
+    """Extract (baseScore, engine_severity, cvss_severity, vectorString)."""
     for key in ("cvssMetricV31", "cvssMetricV30"):
         entries = metrics.get(key) or []
         if entries:
             primary = next((e for e in entries if e.get("type") == "Primary"), entries[0])
             data = primary.get("cvssData") or {}
             score = data.get("baseScore")
-            severity = _normalize_severity(data.get("baseSeverity"))
-            vector = data.get("vectorString")
-            return score, severity, vector
+            raw_sev = data.get("baseSeverity")
+            return score, _normalize_severity(raw_sev), _normalize_cvss_severity(raw_sev), data.get("vectorString")
 
     v2_entries = metrics.get("cvssMetricV2") or []
     if v2_entries:
         primary = next((e for e in v2_entries if e.get("type") == "Primary"), v2_entries[0])
         data = primary.get("cvssData") or {}
         score = data.get("baseScore")
-        severity = _normalize_severity(primary.get("baseSeverity") or data.get("baseSeverity"))
-        vector = data.get("vectorString")
-        return score, severity, vector
+        raw_sev = primary.get("baseSeverity") or data.get("baseSeverity")
+        return score, _normalize_severity(raw_sev), _normalize_cvss_severity(raw_sev), data.get("vectorString")
 
-    return None, "Info", None
+    return None, "Info", "Unknown", None
 
 
 def _collect_node_cpe_matches(node: dict[str, Any]) -> list[dict[str, Any]]:
@@ -90,14 +96,12 @@ def _collect_node_cpe_matches(node: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _extract_cpe_matches(cve_obj: dict[str, Any]) -> list[dict[str, Any]]:
-    """Extract vulnerable CPE match criteria, skipping multi-node AND hardware combos."""
+    """Extract flat vulnerable CPE match criteria for summary/fallback inspection."""
     collected: list[dict[str, Any]] = []
     for cfg in cve_obj.get("configurations", []):
         if cfg.get("negate"):
             continue
         nodes = cfg.get("nodes", [])
-        # Multi-node AND configs pair software/OS with specific hardware/platform CPEs;
-        # matching the software node alone from a network banner causes false positives.
         if cfg.get("operator") == "AND" and len(nodes) > 1:
             continue
         for node in nodes:
@@ -117,7 +121,7 @@ def extract_cves_from_nvd_payload(payload: dict[str, Any]) -> list[dict[str, Any
         cve_obj = item.get("cve") if isinstance(item, dict) else None
         if not isinstance(cve_obj, dict) or not cve_obj.get("id"):
             continue
-        score, severity, vector = _extract_cvss(cve_obj.get("metrics") or {})
+        score, severity, cvss_severity, vector = _extract_cvss(cve_obj.get("metrics") or {})
         refs = [
             ref["url"]
             for ref in cve_obj.get("references", [])
@@ -129,10 +133,12 @@ def extract_cves_from_nvd_payload(payload: dict[str, Any]) -> list[dict[str, Any
                 "description": _extract_english_description(cve_obj),
                 "cvss_score": score,
                 "severity": severity,
+                "cvss_severity": cvss_severity,
                 "vector": vector,
                 "published": cve_obj.get("published"),
                 "last_modified": cve_obj.get("lastModified"),
                 "references": refs[:5],
+                "configurations": cve_obj.get("configurations", []),
                 "cpe_matches": _extract_cpe_matches(cve_obj),
             }
         )
@@ -183,7 +189,12 @@ class NVDClient:
         try:
             data = json.loads(self.cache_path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                return data
+                # Discard stale pre-M9 cache entries that lack full NVD configuration trees.
+                return {
+                    k: v
+                    for k, v in data.items()
+                    if isinstance(v, list) and all(isinstance(r, dict) and "configurations" in r for r in v)
+                }
         except (OSError, json.JSONDecodeError):
             pass
         return {}

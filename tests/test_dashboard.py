@@ -46,6 +46,10 @@ class TestDashboard(unittest.TestCase):
         detail = self.client.get(f"/assessment/{self.aid}")
         self.assertEqual(detail.status_code, 200)
         self.assertIn(b"NET-TELNET-001", detail.data)
+        self.assertIn(b"Confirmed", detail.data)
+        self.assertIn(b"Potential", detail.data)
+        self.assertEqual(detail.headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(detail.headers.get("X-Frame-Options"), "DENY")
 
         missing = self.client.get("/assessment/999")
         self.assertEqual(missing.status_code, 404)

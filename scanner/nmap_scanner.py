@@ -13,6 +13,7 @@ import xml.etree.ElementTree as ET
 from typing import Optional
 
 from engine.models import Service
+from scanner.component_extractor import extract_service_components
 from scanner.cpe import normalize_cpe
 
 DEFAULT_TIMEOUT = 120
@@ -185,19 +186,21 @@ def parse_nmap_xml(xml_data: str) -> list[Service]:
                 if svc_elem.get("conf"):
                     raw["service_conf"] = svc_elem.get("conf")
 
-            services.append(
-                Service(
-                    name=name,
-                    port=port,
-                    state=state,
-                    version=version,
-                    product=product,
-                    extrainfo=extrainfo,
-                    raw=raw,
-                    cpes=cpes,
-                    normalized_cpes=normalized_cpes,
-                )
+            svc_obj = Service(
+                name=name,
+                port=port,
+                state=state,
+                version=version,
+                product=product,
+                extrainfo=extrainfo,
+                raw=raw,
+                cpes=cpes,
+                normalized_cpes=normalized_cpes,
             )
+            components, prod_status = extract_service_components(svc_obj)
+            svc_obj.components = components
+            svc_obj.product_identification = prod_status
+            services.append(svc_obj)
 
     return services
 

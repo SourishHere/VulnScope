@@ -80,6 +80,7 @@ VulnScope/
 │   └── templates/
 ├── scanner/
 │   ├── __init__.py
+│   ├── component_extractor.py
 │   ├── cpe.py
 │   ├── http_inspector.py
 │   └── nmap_scanner.py
@@ -104,11 +105,11 @@ VulnScope/
 
 ---
 
-## CPE & CVE Matching (M3.1 – M3.2)
+## CPE, Component Attribution & CVE Matching
 
-- **CPE preservation (M3.1):** Nmap may emit CPE 2.2 URI identifiers such as `cpe:/a:openbsd:openssh:4.7p1`. VulnScope preserves the original value and converts supported identifiers literally to CPE 2.3 formatted strings without inferring separate update fields from version suffixes.
-- **CVE matching (M3.2):** Matches normalized CPE 2.3 identifiers with concrete versions against NVD `cpeMatch` criteria (exact versions and `versionStart*`/`versionEnd*` bounds). Services without concrete versions or CPEs are never matched on service name alone.
-- **Confidence & backports:** Because Nmap service banners often keep upstream version strings even when an OS distribution (e.g., Ubuntu, Debian, RHEL) backports security fixes, CVE findings are flagged with `needs_manual_verification=True` and downgraded to `Medium` confidence for range matches or distribution-tagged banners.
+- **Component separation (`scanner/component_extractor.py`):** Application software (e.g., `Werkzeug httpd 3.1.9`) is kept separate from runtime components (e.g., `Python 3.9.6`) and unidentified services (`RTSP`, product `Unknown`). Runtime CPEs are attributed strictly to the runtime component rather than the application, and missing product/version data never fabricates a CPE.
+- **Full NVD criteria & configuration evaluation (`intel/cve_matcher.py`):** Evaluates all 11 CPE 2.3 attributes, `versionStart*`/`versionEnd*` bounds, `AND`/`OR` configuration logic, `negate` criteria, and platform conditions.
+- **Applicability statuses:** Distinguishes `Confirmed`, `Potential`, `Needs Verification`, `Not Applicable`, `Unverified`, and `Unsupported` separately from NVD CVSS severity and VulnScope's calculated risk score (`0–100`). Wildcard CPEs or incomplete version matches are never marked `Confirmed`.
 
 ---
 

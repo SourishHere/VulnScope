@@ -1,4 +1,4 @@
-"""Unit tests for HTTP header inspection and HTTP-HDR-001 rule."""
+"""Unit tests for HTTP header inspection, per-header checks, and server disclosure."""
 
 import unittest
 
@@ -15,29 +15,62 @@ class TestHTTPRules(unittest.TestCase):
         findings = self.engine.assess([Service(name="http", port=8080, state="open")])
         self.assertEqual(findings, [])
 
-    def test_http_missing_security_headers_and_server_disclosure(self):
+    def test_http_missing_security_headers_checked_individually_with_purposes(self):
         svc = Service(
             name="https",
             port=443,
             state="open",
+            product="Werkzeug httpd",
+            version="3.1.9",
             raw={
                 "host": "192.0.2.10",
                 "http_url": "https://192.0.2.10:443/",
                 "http_headers": {
-                    "Server": "Apache/2.4.29 (Ubuntu)",
-                    "X-Powered-By": "PHP/7.2",
+                    "Server": "Werkzeug/3.1.9 Python/3.9.6",
+                    "X-Powered-By": "Flask",
                 },
             },
         )
         findings = self.engine.assess([svc])
-        titles = {f.title for f in findings}
-        self.assertIn("Missing HTTP Security Headers", titles)
-        self.assertIn("HTTP Server Technology Header Disclosure", titles)
+        by_title = {f.title: f for f in findings}
 
-        hdr_finding = next(f for f in findings if f.title == "Missing HTTP Security Headers")
-        self.assertEqual(hdr_finding.severity, "Low")
-        self.assertIn("Strict-Transport-Security", hdr_finding.evidence)
-        self.assertIn("X-Content-Type-Options", hdr_finding.evidence)
+        self.assertIn("Missing HTTP Security Header: Strict-Transport-Security", by_title)
+        self.assertIn("Missing HTTP Security Header: Content-Security-Policy", by_title)
+        self.assertIn("Missing HTTP Security Header: X-Frame-Options", by_title)
+        self.assertIn("Missing HTTP Security Header: X-Content-Type-Options", by_title)
+        self.assertIn("HTTP Server Technology Header Disclosure", by_title)
+
+        # Missing HSTS on HTTPS should be more severe than X-Content-Type-Options
+        self.assertEqual(
+            by_title["Missing HTTP Security Header: Strict-Transport-Security"].severity,
+            "Medium",
+        )
+        self.assertEqual(
+            by_title["Missing HTTP Security Header: X-Content-Type-Options"].severity,
+            "Low",
+        )
+
+        disclosure = by_title["HTTP Server Technology Header Disclosure"]
+        self.assertEqual(disclosure.severity, "Info")
+        self.assertIn("Werkzeug/3.1.9 Python/3.9.6", disclosure.evidence)
+        self.assertIn("does not prove", disclosure.description.lower())
+
+    def test_configurable_expected_http_headers(self):
+        svc = Service(
+            name="http",
+            port=80,
+            state="open",
+            raw={
+                "host": "192.0.2.10",
+                "http_headers": {"X-Content-Type-Options": "nosniff"},
+            },
+        )
+        findings = self.engine.assess(
+            [svc],
+            context={"expected_http_headers": ["X-Content-Type-Options", "Referrer-Policy"]},
+        )
+        self.assertEqual(len(findings), 1)
+        self.assertIn("Referrer-Policy", findings[0].title)
 
     def test_hardened_https_headers_produce_no_findings(self):
         svc = Service(
@@ -49,7 +82,7 @@ class TestHTTPRules(unittest.TestCase):
                 "http_headers": {
                     "Strict-Transport-Security": "max-age=31536000",
                     "X-Content-Type-Options": "nosniff",
-                    "Content-Security-Policy": "default-src 'self'",
+                    "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'",
                 },
             },
         )

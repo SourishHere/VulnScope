@@ -122,9 +122,36 @@ class TestRiskAnalyzer(unittest.TestCase):
         self.assertEqual(scores, sorted(scores, reverse=True))
 
         self.assertEqual(summary["overall_risk"], "Critical")
-        self.assertEqual(summary["confirmed_actionable"], 1)  # Telnet
-        self.assertEqual(summary["needs_verification"], 3)    # 2 CVEs + FTP
+        # Telnet (Confirmed) + CVE-2011-2523 (Confirmed) = 2 confirmed actionable; CVE-2024-6387 (Potential) + FTP (Needs Verification) = 2
+        self.assertEqual(summary["confirmed_actionable"], 2)
+        self.assertEqual(summary["needs_verification"], 2)
         self.assertEqual(summary["informational"], 1)         # SSH info
+        self.assertEqual(summary["status_counts"]["Confirmed"], 3)  # Telnet + CVE-2011-2523 + SSH Info
+        self.assertEqual(summary["status_counts"]["Potential"], 1)
+        self.assertEqual(summary["status_counts"]["Needs Verification"], 1)
+
+    def test_unverified_and_unsupported_cannot_have_high_confidence_and_cvss_stays_separate(self):
+        unverified = Finding(
+            title="CVE-2099-0001",
+            category="Known Vulnerability (CVE)",
+            severity="Critical",
+            confidence="High",
+            port=5001,
+            evidence="Matched CPE cpe:2.3:a:python:python:3.9.6:*:*:*:*:*:*:*",
+            description="Unverified candidate",
+            recommendation="Verify manually",
+            cve="CVE-2099-0001",
+            cvss_score=9.8,
+            cvss_severity="Critical",
+            applicability_status="Unverified",
+            needs_manual_verification=True,
+            host="127.0.0.1",
+        )
+        self.analyzer.score_finding(unverified)
+        self.assertEqual(unverified.confidence, "Low")
+        self.assertEqual(unverified.cvss_severity, "Critical")
+        self.assertNotEqual(unverified.risk_level, "Critical")
+        self.assertLess(unverified.risk_score, 35.0)
 
 
 if __name__ == "__main__":

@@ -1,19 +1,76 @@
-"""CSV, print-ready HTML, and Markdown report generators (Milestone 8)."""
+"""CSV, print-ready HTML, Markdown, and JSON report generators (Milestone 8+)."""
 
 from __future__ import annotations
 
 import csv
 import html
 import io
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from engine.models import Finding, Service
+from engine.models import APPLICABILITY_STATUSES, Finding, Service
+
+
+def build_json_report_payload(
+    target: str,
+    services: list[Service],
+    findings: list[Finding],
+    severity_counts: dict[str, int],
+    risk_summary: dict[str, Any],
+) -> dict[str, Any]:
+    """Build a structured JSON report preserving both legacy and attribution fields."""
+    return {
+        "target": target,
+        "services": [
+            {
+                "name": s.name,
+                "port": s.port,
+                "state": s.state,
+                "product": s.product,
+                "version": s.version,
+                "extrainfo": s.extrainfo,
+                "product_identification": s.product_identification,
+                "host": s.raw.get("host") if isinstance(s.raw, dict) else None,
+                "protocol": s.raw.get("protocol") if isinstance(s.raw, dict) else None,
+                "cpes": s.cpes,
+                "normalized_cpes": s.normalized_cpes,
+                "components": [c.to_dict() for c in s.components],
+            }
+            for s in services
+        ],
+        "summary": {
+            "severity_counts": severity_counts,
+            "risk": risk_summary,
+            "applicability_counts": risk_summary.get("status_counts", {}),
+            "total_findings": len(findings),
+        },
+        "findings": [
+            {
+                **f.to_dict(),
+                "cve_id": f.cve,
+                "vulnscope_risk_score": f.risk_score,
+                "verification_required": f.needs_manual_verification,
+            }
+            for f in findings
+        ],
+    }
+
+
+def render_json_report(
+    target: str,
+    services: list[Service],
+    findings: list[Finding],
+    severity_counts: dict[str, int],
+    risk_summary: dict[str, Any],
+) -> str:
+    payload = build_json_report_payload(target, services, findings, severity_counts, risk_summary)
+    return json.dumps(payload, indent=2)
 
 
 def render_csv_report(target: str, findings: list[Finding]) -> str:
-    """Render findings to CSV format as a string."""
+    """Render findings to CSV format with component attribution and applicability status."""
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(
@@ -22,13 +79,19 @@ def render_csv_report(target: str, findings: list[Finding]) -> str:
             "Host",
             "Port",
             "Rule ID",
+            "Component",
+            "Detected Product",
+            "Detected Version",
+            "Matched CPE",
+            "Applicability Status",
             "Priority",
-            "Risk Score",
-            "Severity",
+            "VulnScope Risk Score",
+            "VulnScope Risk Level",
+            "CVSS Score",
+            "CVSS Severity",
             "Confidence",
             "CVE",
-            "CVSS",
-            "Needs Manual Verification",
+            "Verification Required",
             "Title",
             "Evidence",
             "Recommendation",
@@ -41,12 +104,18 @@ def render_csv_report(target: str, findings: list[Finding]) -> str:
                 f.host or "",
                 f.port if f.port is not None else "",
                 f.rule_id,
+                f.component or "",
+                f.detected_product or "",
+                f.detected_version or "",
+                f.matched_cpe or "",
+                f.applicability_status,
                 f.priority or "",
                 f.risk_score if f.risk_score is not None else "",
-                f.severity,
+                f.risk_level or "",
+                f.cvss_score if f.cvss_score is not None else "",
+                f.cvss_severity or f.severity,
                 f.confidence,
                 f.cve or "",
-                f.cvss_score if f.cvss_score is not None else "",
                 "Yes" if f.needs_manual_verification else "No",
                 f.title,
                 f.evidence,
@@ -73,15 +142,23 @@ def render_markdown_report(
 ) -> str:
     """Render a structured Markdown vulnerability assessment report."""
     timestamp = generated_at or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    status_counts = risk_summary.get("status_counts", {})
+    status_summary = ", ".join(
+        f"{st}: {status_counts.get(st, 0)}"
+        for st in APPLICABILITY_STATUSES
+        if status_counts.get(st, 0) > 0
+    ) or "None"
+
     lines = [
         "# VulnScope Security Assessment Report",
         "",
         f"- **Target:** `{target}`",
         f"- **Generated:** {timestamp}",
-        f"- **Overall Risk:** **{risk_summary.get('overall_risk', 'Minimal')}** "
+        f"- **Overall VulnScope Risk:** **{risk_summary.get('overall_risk', 'Minimal')}** "
         f"(Highest Score: {risk_summary.get('highest_score', 0.0)}/100)",
+        f"- **Applicability Statuses:** {status_summary}",
         f"- **Actionability:** {risk_summary.get('confirmed_actionable', 0)} confirmed actionable, "
-        f"{risk_summary.get('needs_verification', 0)} requiring manual verification, "
+        f"{risk_summary.get('needs_verification', 0)} requiring verification, "
         f"{risk_summary.get('informational', 0)} informational",
         "",
         "## Severity Summary",
@@ -101,35 +178,51 @@ def render_markdown_report(
     else:
         lines.extend(
             [
-                "| Host | Port / Protocol | State | Service | Product / Version |",
-                "|---|---|---|---|---|",
+                "| Host | Port / Protocol | State | Service | Identification | Product / Version |",
+                "|---|---|---|---|---|---|",
             ]
         )
         for s in services:
             host = (s.raw.get("host") if isinstance(s.raw, dict) else None) or "-"
             proto = (s.raw.get("protocol") if isinstance(s.raw, dict) else None) or "tcp"
-            details = " ".join(p for p in (s.product, s.version, s.extrainfo) if p) or "-"
-            lines.append(f"| {host} | {s.port}/{proto} | {s.state} | {s.name or 'unknown'} | {details} |")
+            details = " ".join(p for p in (s.product, s.version, s.extrainfo) if p) or "Unknown"
+            lines.append(
+                f"| {host} | {s.port}/{proto} | {s.state} | {s.name or 'unknown'} | "
+                f"{s.product_identification} | {details} |"
+            )
 
     lines.extend(["", f"## Prioritised Findings ({len(findings)})", ""])
     if not findings:
         lines.append("_No security findings reported._")
     else:
         for idx, f in enumerate(findings, start=1):
-            lines.append(f"### {idx}. [{f.severity}] {f.title}")
+            lines.append(f"### {idx}. [{f.applicability_status}] {f.title}")
             lines.append("")
             lines.append(f"- **Rule ID:** `{f.rule_id}`")
+            if f.component:
+                lines.append(
+                    f"- **Component:** {f.component} "
+                    f"(Product: {f.detected_product or 'Unknown'}, Version: {f.detected_version or 'Unknown'})"
+                )
+            if f.matched_cpe:
+                lines.append(f"- **Matched CPE:** `{f.matched_cpe}`")
             if f.host:
                 lines.append(f"- **Host:** `{f.host}`")
             if f.port is not None:
                 lines.append(f"- **Port:** {f.port}")
-            if f.risk_score is not None and f.priority:
-                lines.append(f"- **Risk Score:** {f.risk_score}/100 ({f.priority})")
-            lines.append(f"- **Confidence:** {f.confidence}")
+            lines.append(f"- **Applicability Status:** {f.applicability_status}")
             if f.cve:
-                lines.append(f"- **CVE:** {f.cve} (CVSS: {f.cvss_score if f.cvss_score is not None else 'N/A'})")
+                lines.append(
+                    f"- **CVSS:** {f.cvss_score if f.cvss_score is not None else 'N/A'} "
+                    f"({f.cvss_severity or 'Unknown'})"
+                )
+            if f.risk_score is not None and f.priority:
+                lines.append(
+                    f"- **VulnScope Risk:** {f.risk_score}/100 ({f.risk_level or f.priority})"
+                )
+            lines.append(f"- **Confidence:** {f.confidence}")
             lines.append(
-                f"- **Manual Verification Required:** {'Yes' if f.needs_manual_verification else 'No'}"
+                f"- **Verification Required:** {'Yes' if f.needs_manual_verification else 'No'}"
             )
             lines.append(f"- **Evidence:** {f.evidence}")
             lines.append(f"- **Description:** {f.description}")
@@ -167,36 +260,40 @@ def render_html_report(
     """Render a self-contained, print-ready HTML assessment report."""
     esc = html.escape
     timestamp = generated_at or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    status_counts = risk_summary.get("status_counts", {})
 
     service_rows = []
     for s in services:
         host = (s.raw.get("host") if isinstance(s.raw, dict) else None) or "-"
         proto = (s.raw.get("protocol") if isinstance(s.raw, dict) else None) or "tcp"
-        details = " ".join(p for p in (s.product, s.version, s.extrainfo) if p) or "-"
+        details = " ".join(p for p in (s.product, s.version, s.extrainfo) if p) or "Unknown"
         service_rows.append(
             f"<tr><td>{esc(str(host))}</td><td>{esc(f'{s.port}/{proto}')}</td>"
             f"<td>{esc(s.state)}</td><td>{esc(s.name or 'unknown')}</td>"
-            f"<td>{esc(details)}</td></tr>"
+            f"<td>{esc(s.product_identification)}</td><td>{esc(details)}</td></tr>"
         )
     services_html = (
         "\n".join(service_rows)
         if service_rows
-        else '<tr><td colspan="5">No open services discovered.</td></tr>'
+        else '<tr><td colspan="6">No open services discovered.</td></tr>'
     )
 
     finding_cards = []
     for f in findings:
         sev_cls = f.severity.lower()
+        cvss_label = f.cvss_severity or f.severity
         cve_badge = (
-            f'<span class="badge">{esc(f.cve)} (CVSS {esc(str(f.cvss_score))})</span>'
+            f'<span class="badge">{esc(f.cve)} &middot; CVSS {esc(str(f.cvss_score))} ({esc(cvss_label)})</span>'
             if f.cve
             else ""
         )
-        verify_badge = (
-            '<span class="badge warn">Manual Verification Required</span>'
-            if f.needs_manual_verification
-            else '<span class="badge ok">Confirmed</span>'
+        comp_badge = (
+            f'<span class="badge">{esc(f.component)}</span>'
+            if f.component
+            else ""
         )
+        status_cls = "ok" if f.applicability_status == "Confirmed" else "warn"
+        status_badge = f'<span class="badge {status_cls}">{esc(f.applicability_status)}</span>'
         host_port = f"{f.host}:{f.port}" if f.host and f.port is not None else f"Port {f.port}"
         finding_cards.append(
             f"""
@@ -204,13 +301,14 @@ def render_html_report(
               <div class="finding-head">
                 <span class="sev-pill sev-{esc(sev_cls)}">{esc(f.severity)}</span>
                 <h3>{esc(f.title)}</h3>
+                {comp_badge}
                 {cve_badge}
-                {verify_badge}
+                {status_badge}
               </div>
               <p class="meta">
                 Rule: <code>{esc(f.rule_id)}</code> &middot;
                 Target: <code>{esc(host_port)}</code> &middot;
-                Risk: <strong>{esc(str(f.risk_score))}/100 ({esc(f.priority or '-')})</strong> &middot;
+                VulnScope Risk: <strong>{esc(str(f.risk_score))}/100 ({esc(f.risk_level or f.priority or '-')})</strong> &middot;
                 Confidence: {esc(f.confidence)}
               </p>
               <p><strong>Evidence:</strong> {esc(f.evidence)}</p>
@@ -262,16 +360,16 @@ def render_html_report(
     ({esc(str(risk_summary.get("highest_score", 0.0)))}/100)</p>
   </header>
   <section class="grid">
-    <div class="card"><div>Critical</div><div class="val">{severity_counts.get("Critical", 0)}</div></div>
-    <div class="card"><div>High</div><div class="val">{severity_counts.get("High", 0)}</div></div>
-    <div class="card"><div>Medium</div><div class="val">{severity_counts.get("Medium", 0)}</div></div>
-    <div class="card"><div>Low</div><div class="val">{severity_counts.get("Low", 0)}</div></div>
-    <div class="card"><div>Info</div><div class="val">{severity_counts.get("Info", 0)}</div></div>
+    <div class="card"><div>Confirmed</div><div class="val">{status_counts.get("Confirmed", 0)}</div></div>
+    <div class="card"><div>Potential</div><div class="val">{status_counts.get("Potential", 0)}</div></div>
+    <div class="card"><div>Needs Verify</div><div class="val">{status_counts.get("Needs Verification", 0)}</div></div>
+    <div class="card"><div>Unverified</div><div class="val">{status_counts.get("Unverified", 0)}</div></div>
+    <div class="card"><div>Unsupported</div><div class="val">{status_counts.get("Unsupported", 0)}</div></div>
     <div class="card"><div>Total Findings</div><div class="val">{len(findings)}</div></div>
   </section>
   <h2>Discovered Open Services ({len(services)})</h2>
   <table>
-    <thead><tr><th>Host</th><th>Port / Protocol</th><th>State</th><th>Service</th><th>Product / Version</th></tr></thead>
+    <thead><tr><th>Host</th><th>Port / Protocol</th><th>State</th><th>Service</th><th>Identification</th><th>Product / Version</th></tr></thead>
     <tbody>{services_html}</tbody>
   </table>
   <h2>Prioritised Findings ({len(findings)})</h2>

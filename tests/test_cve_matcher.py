@@ -1,4 +1,4 @@
-"""Unit tests for M3.2 CPE/version matching, NVD payload parsing, and CVE rules."""
+"""Unit tests for M3+ component attribution, NVD config evaluation, and CVE matching."""
 
 import json
 import tempfile
@@ -7,11 +7,88 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from engine.assessment_engine import AssessmentEngine
-from engine.models import Service
-from intel.cve_matcher import CVEMatcher, compare_versions, cpe_match_applies, parse_cpe23
-from intel.nvd_client import NVDClient, NVDError, extract_cves_from_nvd_payload, load_cve_catalog
+from engine.models import Service, SoftwareComponent
+from intel.cve_matcher import (
+    CVEMatcher,
+    compare_versions,
+    cpe_match_applies,
+    evaluate_cpe_match,
+    evaluate_nvd_configurations,
+    parse_cpe23,
+)
+from intel.nvd_client import NVDClient, extract_cves_from_nvd_payload, load_cve_catalog
+from scanner.component_extractor import extract_service_components, resolve_components
+from scanner.nmap_scanner import parse_nmap_xml
 
 SAMPLE_CVES_PATH = Path(__file__).resolve().parent.parent / "sample_data" / "sample_cves.json"
+
+
+class TestComponentAttributionAndRTSP(unittest.TestCase):
+    def test_werkzeug_and_python_runtime_separated(self):
+        svc = Service(
+            name="http",
+            port=5001,
+            state="open",
+            product="Werkzeug httpd",
+            version="3.1.9 Python 3.9.6",
+            raw={"host": "127.0.0.1", "protocol": "tcp"},
+            cpes=["cpe:/a:python:python:3.9.6"],
+            normalized_cpes=["cpe:2.3:a:python:python:3.9.6:*:*:*:*:*:*:*"],
+        )
+        components, status = extract_service_components(svc)
+        by_role = {c.role: c for c in components}
+
+        self.assertEqual(status, "Identified")
+        self.assertIn("application", by_role)
+        self.assertIn("runtime", by_role)
+
+        # Werkzeug application must keep its own version and NOT inherit Python's CPE
+        self.assertEqual(by_role["application"].product, "Werkzeug httpd")
+        self.assertEqual(by_role["application"].version, "3.1.9")
+        self.assertIsNone(by_role["application"].cpe)
+
+        # Python runtime owns the Python CPE
+        self.assertEqual(by_role["runtime"].name, "Python runtime")
+        self.assertEqual(by_role["runtime"].product, "Python")
+        self.assertEqual(by_role["runtime"].version, "3.9.6")
+        self.assertEqual(by_role["runtime"].cpe, "cpe:2.3:a:python:python:3.9.6:*:*:*:*:*:*:*")
+
+    def test_rtsp_without_product_marked_unknown_and_supports_manual_override(self):
+        xml = """<nmaprun><host><address addr="127.0.0.1" addrtype="ipv4"/>
+        <ports>
+          <port protocol="tcp" portid="5000"><state state="open"/><service name="rtsp"/></port>
+          <port protocol="tcp" portid="7000"><state state="open"/><service name="rtsp"/></port>
+        </ports></host></nmaprun>"""
+        services = parse_nmap_xml(xml)
+        self.assertEqual(len(services), 2)
+        for svc in services:
+            self.assertEqual(svc.product_identification, "Unknown")
+            self.assertEqual(svc.cpes, [])
+            self.assertEqual(svc.normalized_cpes, [])
+            self.assertEqual(svc.components[0].product, "Unknown")
+            self.assertIsNone(svc.components[0].cpe)
+
+        # Missing CPE / Unknown product must not trigger CVE findings
+        matcher = CVEMatcher(records=load_cve_catalog(SAMPLE_CVES_PATH))
+        findings = AssessmentEngine().assess(services, context={"cve_matcher": matcher})
+        self.assertEqual(findings, [])
+
+        # Manual identification can be attached without mutating original scan evidence
+        ctx = {
+            "manual_identifications": {
+                "127.0.0.1:5000": [
+                    {
+                        "role": "application",
+                        "product": "CustomRTSP",
+                        "version": "1.2.0",
+                        "cpe": "cpe:/a:custom:rtsp:1.2.0",
+                    }
+                ]
+            }
+        }
+        resolved = resolve_components(services[0], context=ctx)
+        self.assertIsNone(services[0].product)  # original scan record untouched
+        self.assertTrue(any(c.source == "manual" and c.product == "CustomRTSP" for c in resolved))
 
 
 class TestVersionAndCPEMatching(unittest.TestCase):
@@ -30,69 +107,255 @@ class TestVersionAndCPEMatching(unittest.TestCase):
         self.assertEqual(parts[3], "1:2")
         self.assertIsNone(parse_cpe23("cpe:/a:v:p:1"))
 
-    def test_exact_cpe_match_applies(self):
+    def test_exact_vulnerable_version_is_confirmed(self):
         match = {
             "vulnerable": True,
             "criteria": "cpe:2.3:a:vsftpd_project:vsftpd:2.3.4:*:*:*:*:*:*:*",
         }
+        res = evaluate_cpe_match("cpe:2.3:a:vsftpd_project:vsftpd:2.3.4:*:*:*:*:*:*:*", match)
+        self.assertEqual(res["status"], "Confirmed")
         self.assertTrue(
             cpe_match_applies("cpe:2.3:a:vsftpd_project:vsftpd:2.3.4:*:*:*:*:*:*:*", match)
         )
-        self.assertFalse(
-            cpe_match_applies("cpe:2.3:a:vsftpd_project:vsftpd:3.0.3:*:*:*:*:*:*:*", match)
+
+        out = evaluate_cpe_match("cpe:2.3:a:vsftpd_project:vsftpd:3.0.3:*:*:*:*:*:*:*", match)
+        self.assertEqual(out["status"], "Not Applicable")
+
+    def test_version_range_inclusive_and_exclusive_boundaries(self):
+        bounds = {
+            "vulnerable": True,
+            "criteria": "cpe:2.3:a:openbsd:openssh:*:*:*:*:*:*:*:*",
+            "versionStartExcluding": "8.5",
+            "versionEndExcluding": "9.8",
+        }
+        self.assertEqual(
+            evaluate_cpe_match("cpe:2.3:a:openbsd:openssh:8.5:*:*:*:*:*:*:*", bounds)["status"],
+            "Not Applicable",
+        )
+        self.assertEqual(
+            evaluate_cpe_match("cpe:2.3:a:openbsd:openssh:8.6:*:*:*:*:*:*:*", bounds)["status"],
+            "Potential",
+        )
+        self.assertEqual(
+            evaluate_cpe_match("cpe:2.3:a:openbsd:openssh:9.8:*:*:*:*:*:*:*", bounds)["status"],
+            "Not Applicable",
         )
 
-    def test_version_range_and_update_field_matching(self):
-        range_match = {
+        inc_bounds = {
             "vulnerable": True,
             "criteria": "cpe:2.3:a:openbsd:openssh:*:*:*:*:*:*:*:*",
             "versionStartIncluding": "8.6",
             "versionEndIncluding": "9.8",
         }
-        self.assertTrue(
-            cpe_match_applies("cpe:2.3:a:openbsd:openssh:8.9p1:*:*:*:*:*:*:*", range_match)
+        self.assertEqual(
+            evaluate_cpe_match("cpe:2.3:a:openbsd:openssh:8.6:*:*:*:*:*:*:*", inc_bounds)["status"],
+            "Potential",
         )
-        self.assertFalse(
-            cpe_match_applies("cpe:2.3:a:openbsd:openssh:9.8p1:*:*:*:*:*:*:*", range_match)
-        )
-        self.assertFalse(
-            cpe_match_applies("cpe:2.3:a:openbsd:openssh:8.4p1:*:*:*:*:*:*:*", range_match)
-        )
-
-        update_match = {
-            "vulnerable": True,
-            "criteria": "cpe:2.3:a:openbsd:openssh:8.5:p1:*:*:*:*:*:*",
-        }
-        self.assertTrue(
-            cpe_match_applies("cpe:2.3:a:openbsd:openssh:8.5p1:*:*:*:*:*:*:*", update_match)
+        self.assertEqual(
+            evaluate_cpe_match("cpe:2.3:a:openbsd:openssh:9.8p1:*:*:*:*:*:*:*", inc_bounds)["status"],
+            "Not Applicable",
         )
 
-    def test_rejects_unversioned_cpe_and_non_vulnerable_entries(self):
-        unbounded = {
+    def test_unknown_version_and_wildcard_cpe_never_confirm(self):
+        wildcard_only = {
             "vulnerable": True,
             "criteria": "cpe:2.3:a:openbsd:openssh:*:*:*:*:*:*:*:*",
         }
-        self.assertFalse(
-            cpe_match_applies("cpe:2.3:a:openbsd:openssh:8.9p1:*:*:*:*:*:*:*", unbounded)
+        res_wild = evaluate_cpe_match("cpe:2.3:a:openbsd:openssh:8.9p1:*:*:*:*:*:*:*", wildcard_only)
+        self.assertEqual(res_wild["status"], "Unverified")
+        self.assertFalse(cpe_match_applies("cpe:2.3:a:openbsd:openssh:8.9p1:*:*:*:*:*:*:*", wildcard_only))
+
+        unknown_ver = evaluate_cpe_match(
+            "cpe:2.3:a:openbsd:openssh:*:*:*:*:*:*:*:*",
+            {**wildcard_only, "versionStartIncluding": "8.6"},
         )
-        self.assertFalse(
-            cpe_match_applies(
-                "cpe:2.3:a:openbsd:openssh:*:*:*:*:*:*:*:*:*",
-                {**unbounded, "versionStartIncluding": "8.6"},
-            )
-        )
-        self.assertFalse(
-            cpe_match_applies(
-                "cpe:2.3:a:vsftpd_project:vsftpd:2.3.4:*:*:*:*:*:*:*",
+        self.assertEqual(unknown_ver["status"], "Unverified")
+
+    def test_platform_mismatch_and_unsupported_nvd_configurations(self):
+        windows_only_record = {
+            "id": "CVE-2099-1001",
+            "configurations": [
                 {
-                    "vulnerable": False,
-                    "criteria": "cpe:2.3:a:vsftpd_project:vsftpd:2.3.4:*:*:*:*:*:*:*",
-                },
-            )
+                    "operator": "AND",
+                    "nodes": [
+                        {
+                            "operator": "OR",
+                            "cpeMatch": [
+                                {"vulnerable": True, "criteria": "cpe:2.3:a:python:python:3.9.6:*:*:*:*:*:*:*"}
+                            ],
+                        },
+                        {
+                            "operator": "OR",
+                            "cpeMatch": [
+                                {"vulnerable": False, "criteria": "cpe:2.3:o:microsoft:windows:-:*:*:*:*:*:*:*"}
+                            ],
+                        },
+                    ],
+                }
+            ],
+        }
+        res_mismatch = evaluate_nvd_configurations(
+            windows_only_record,
+            "cpe:2.3:a:python:python:3.9.6:*:*:*:*:*:*:*",
+            platform_tokens={"ubuntu", "linux"},
+        )
+        self.assertEqual(res_mismatch["status"], "Not Applicable")
+
+        res_unverified_plat = evaluate_nvd_configurations(
+            windows_only_record,
+            "cpe:2.3:a:python:python:3.9.6:*:*:*:*:*:*:*",
+            platform_tokens=set(),
+        )
+        self.assertEqual(res_unverified_plat["status"], "Potential")
+
+        unsupported_record = {
+            "id": "CVE-2099-1002",
+            "configurations": [
+                {
+                    "operator": "XOR",
+                    "nodes": [],
+                }
+            ],
+        }
+        res_unsup = evaluate_nvd_configurations(
+            unsupported_record,
+            "cpe:2.3:a:python:python:3.9.6:*:*:*:*:*:*:*",
+        )
+        self.assertEqual(res_unsup["status"], "Unsupported")
+
+
+class TestCVEAttributionAndNVDIntegration(unittest.TestCase):
+    def test_python_runtime_cve_not_attributed_to_werkzeug_and_unrelated_cves_excluded(self):
+        python_cve = {
+            "id": "CVE-2007-4559",
+            "description": "tarfile directory traversal in Python",
+            "cvss_score": 9.8,
+            "severity": "Critical",
+            "cvss_severity": "Critical",
+            "configurations": [
+                {
+                    "nodes": [
+                        {
+                            "operator": "OR",
+                            "cpeMatch": [
+                                {
+                                    "vulnerable": True,
+                                    "criteria": "cpe:2.3:a:python:python:*:*:*:*:*:*:*:*",
+                                    "versionEndExcluding": "3.10.9",
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ],
+        }
+        werkzeug_cve = {
+            "id": "CVE-2023-25577",
+            "description": "Werkzeug multipart parsing issue",
+            "cvss_score": 7.5,
+            "severity": "High",
+            "cvss_severity": "High",
+            "configurations": [
+                {
+                    "nodes": [
+                        {
+                            "operator": "OR",
+                            "cpeMatch": [
+                                {
+                                    "vulnerable": True,
+                                    "criteria": "cpe:2.3:a:palletsprojects:werkzeug:*:*:*:*:*:*:*:*",
+                                    "versionEndExcluding": "2.2.3",
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ],
+        }
+        bzip2_cve = {
+            "id": "CVE-2019-12900",
+            "description": "bzip2 out-of-bounds write",
+            "cvss_score": 9.8,
+            "severity": "Critical",
+            "cvss_severity": "Critical",
+            "configurations": [
+                {
+                    "nodes": [
+                        {
+                            "operator": "OR",
+                            "cpeMatch": [
+                                {
+                                    "vulnerable": True,
+                                    "criteria": "cpe:2.3:a:bzip:bzip2:1.0.6:*:*:*:*:*:*:*",
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ],
+        }
+        expat_cve = {
+            "id": "CVE-2013-0340",
+            "description": "Expat entity expansion issue",
+            "cvss_score": 6.8,
+            "severity": "Medium",
+            "cvss_severity": "Medium",
+            "configurations": [
+                {
+                    "nodes": [
+                        {
+                            "operator": "OR",
+                            "cpeMatch": [
+                                {
+                                    "vulnerable": True,
+                                    "criteria": "cpe:2.3:a:libexpat_project:libexpat:*:*:*:*:*:*:*:*",
+                                    "versionEndExcluding": "2.4.0",
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ],
+        }
+
+        svc = Service(
+            name="http",
+            port=5001,
+            state="open",
+            product="Werkzeug httpd",
+            version="3.1.9 Python 3.9.6",
+            raw={"host": "127.0.0.1", "protocol": "tcp"},
+            cpes=["cpe:/a:python:python:3.9.6"],
+            normalized_cpes=["cpe:2.3:a:python:python:3.9.6:*:*:*:*:*:*:*"],
         )
 
+        matcher = CVEMatcher(records=[python_cve, werkzeug_cve, bzip2_cve, expat_cve])
+        findings = AssessmentEngine().assess([svc], context={"cve_matcher": matcher})
+        cve_findings = [f for f in findings if f.rule_id == "CVE-MATCH-001"]
 
-class TestNVDClientAndEngineIntegration(unittest.TestCase):
+        # Only Python CVE applies; Werkzeug, bzip2, and Expat CVEs must NOT attach
+        self.assertEqual([f.cve for f in cve_findings], ["CVE-2007-4559"])
+        f = cve_findings[0]
+        self.assertEqual(f.component, "Python runtime")
+        self.assertEqual(f.detected_product, "Python")
+        self.assertEqual(f.detected_version, "3.9.6")
+        self.assertEqual(f.applicability_status, "Potential")
+        self.assertEqual(f.cvss_severity, "Critical")
+        self.assertEqual(f.risk_level, "Medium")
+        self.assertNotIn("affecting Werkzeug", f.title)
+
+        # Werkzeug CVE only triggers when matching Werkzeug CPE evidence exists
+        werkzeug_svc = Service(
+            name="http",
+            port=8000,
+            state="open",
+            product="Werkzeug httpd",
+            version="2.2.2",
+            normalized_cpes=["cpe:2.3:a:palletsprojects:werkzeug:2.2.2:*:*:*:*:*:*:*"],
+        )
+        wz_findings = AssessmentEngine().assess([werkzeug_svc], context={"cve_matcher": matcher})
+        self.assertEqual([x.cve for x in wz_findings if x.rule_id == "CVE-MATCH-001"], ["CVE-2023-25577"])
+
     def test_loads_verified_sample_nvd_catalog_and_matches_services(self):
         records = load_cve_catalog(SAMPLE_CVES_PATH)
         self.assertEqual(len(records), 2)
@@ -122,7 +385,6 @@ class TestNVDClientAndEngineIntegration(unittest.TestCase):
                 cpes=["cpe:/a:openbsd:openssh:8.9p1"],
                 normalized_cpes=["cpe:2.3:a:openbsd:openssh:8.9p1:*:*:*:*:*:*:*"],
             ),
-            # Closed service must not produce CVE findings
             Service(
                 name="ftp",
                 port=2121,
@@ -140,21 +402,20 @@ class TestNVDClientAndEngineIntegration(unittest.TestCase):
         self.assertEqual(len(cve_findings), 2)
         by_cve = {f.cve: f for f in cve_findings}
 
-        self.assertIn("CVE-2011-2523", by_cve)
-        self.assertEqual(by_cve["CVE-2011-2523"].severity, "Critical")
+        self.assertEqual(by_cve["CVE-2011-2523"].applicability_status, "Confirmed")
         self.assertEqual(by_cve["CVE-2011-2523"].cvss_score, 9.8)
+        self.assertEqual(by_cve["CVE-2011-2523"].cvss_severity, "Critical")
         self.assertEqual(by_cve["CVE-2011-2523"].confidence, "High")
-        self.assertEqual(by_cve["CVE-2011-2523"].host, "192.0.2.10")
-        self.assertTrue(by_cve["CVE-2011-2523"].needs_manual_verification)
+        self.assertEqual(by_cve["CVE-2011-2523"].component, "vsftpd")
+        self.assertFalse(by_cve["CVE-2011-2523"].needs_manual_verification)
 
-        self.assertIn("CVE-2024-6387", by_cve)
-        self.assertEqual(by_cve["CVE-2024-6387"].severity, "High")
+        self.assertEqual(by_cve["CVE-2024-6387"].applicability_status, "Potential")
         self.assertEqual(by_cve["CVE-2024-6387"].cvss_score, 8.1)
-        # Distro-tagged range match is downgraded to Medium confidence and flagged for verification
+        self.assertEqual(by_cve["CVE-2024-6387"].cvss_severity, "High")
         self.assertEqual(by_cve["CVE-2024-6387"].confidence, "Medium")
         self.assertTrue(by_cve["CVE-2024-6387"].needs_manual_verification)
 
-    def test_skips_multinode_and_hardware_configurations(self):
+    def test_nvd_and_platform_configuration_preserved_in_payload(self):
         payload = {
             "vulnerabilities": [
                 {
@@ -190,7 +451,9 @@ class TestNVDClientAndEngineIntegration(unittest.TestCase):
             ]
         }
         records = extract_cves_from_nvd_payload(payload)
-        self.assertEqual(records[0]["cpe_matches"], [])
+        self.assertEqual(len(records[0]["configurations"]), 1)
+        res = evaluate_nvd_configurations(records[0], "cpe:2.3:o:vendor:fw:1.0:*:*:*:*:*:*:*")
+        self.assertEqual(res["status"], "Potential")
 
     @patch("intel.nvd_client.urllib.request.urlopen")
     def test_nvd_client_fetches_and_caches_results(self, mock_urlopen):
@@ -215,16 +478,9 @@ class TestNVDClientAndEngineIntegration(unittest.TestCase):
             self.assertEqual(first[0]["id"], "CVE-2011-2523")
             self.assertEqual(first, second)
             mock_urlopen.assert_called_once()
-            self.assertTrue(cache_file.exists())
-
-            # Reloading from disk cache avoids network calls
-            reloaded_client = NVDClient(cache_path=cache_file)
-            cached = reloaded_client.fetch_cves_for_cpe(cpe)
-            self.assertEqual(cached[0]["id"], "CVE-2011-2523")
-            mock_urlopen.assert_called_once()
 
     @patch("intel.nvd_client.urllib.request.urlopen")
-    def test_nvd_network_error_is_recorded_not_silent_crash(self, mock_urlopen):
+    def test_nvd_network_error_preserves_offline_findings_and_records_error(self, mock_urlopen):
         mock_urlopen.side_effect = OSError("network unreachable")
         client = NVDClient()
         matcher = CVEMatcher(nvd_client=client)

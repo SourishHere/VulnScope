@@ -1,4 +1,4 @@
-"""Network-level service exposure rules (Milestone 1)."""
+"""Network-level service exposure rules (Milestone 1+)."""
 
 from engine.models import Finding, Service
 
@@ -27,6 +27,10 @@ def register_network_rules(rm):
                 recommendation="Disable Telnet and use SSH instead.",
                 cve=None,
                 host=_service_host(svc),
+                component=svc.product or "Telnet service",
+                detected_product=svc.product or "Unknown",
+                detected_version=svc.version,
+                applicability_status="Confirmed",
             )]
         return []
 
@@ -45,8 +49,12 @@ def register_network_rules(rm):
                             "transit. Anonymous access was not yet verified.",
                 recommendation="Verify encryption and authentication settings. "
                                "Prefer SFTP or properly configured FTPS.",
-                needs_manual_verification=True,  # confirmed in a later milestone
+                needs_manual_verification=True,
                 host=_service_host(svc),
+                component=svc.product or "FTP service",
+                detected_product=svc.product or "Unknown",
+                detected_version=svc.version,
+                applicability_status="Needs Verification",
             )]
         return []
 
@@ -66,5 +74,9 @@ def register_network_rules(rm):
                             "checks come in the CVE-matching milestone.",
                 recommendation="None required for exposure; keep version patched.",
                 host=_service_host(svc),
+                component=svc.product or "SSH service",
+                detected_product=svc.product or "Unknown",
+                detected_version=svc.version,
+                applicability_status="Confirmed",
             )]
         return []

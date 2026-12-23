@@ -6,6 +6,7 @@ from risk.risk_analyzer import RiskAnalyzer
 from rules.cve_rules import register_cve_rules
 from rules.http_rules import register_http_rules
 from rules.network_rules import register_network_rules
+from scanner.component_extractor import extract_service_components
 
 
 class AssessmentEngine:
@@ -17,9 +18,14 @@ class AssessmentEngine:
         register_cve_rules(self.rm)
 
     def assess(self, raw_services, context=None):
-        services = [
-            s if isinstance(s, Service) else Service(**s) for s in raw_services
-        ]
+        services = []
+        for s in raw_services:
+            svc = s if isinstance(s, Service) else Service(**s)
+            if not svc.components:
+                components, prod_status = extract_service_components(svc)
+                svc.components = components
+                svc.product_identification = prod_status
+            services.append(svc)
         findings = self.rm.evaluate(services, context)
         exposure = context.get("exposure") if isinstance(context, dict) else None
         return self.risk_analyzer.prioritize(findings, exposure=exposure)

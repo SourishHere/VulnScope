@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from engine.assessment_engine import AssessmentEngine
-from engine.models import Service
+from engine.models import APPLICABILITY_STATUSES, Service
 from intel.cve_matcher import CVEMatcher
 from intel.nvd_client import load_cve_catalog
 from reports.report_generator import render_csv_report, render_html_report
@@ -47,17 +47,28 @@ def _serialize_assessment(assessment: dict[str, Any]) -> dict[str, Any]:
                 "product": s.product,
                 "version": s.version,
                 "extrainfo": s.extrainfo,
+                "product_identification": s.product_identification,
+                "components": [c.to_dict() for c in s.components],
                 "cpes": s.cpes,
                 "normalized_cpes": s.normalized_cpes,
             }
             for s in assessment["services"]
         ],
-        "findings": [f.to_dict() for f in assessment["findings"]],
+        "findings": [
+            {
+                **f.to_dict(),
+                "cve_id": f.cve,
+                "vulnscope_risk_score": f.risk_score,
+                "verification_required": f.needs_manual_verification,
+            }
+            for f in assessment["findings"]
+        ],
     }
 
 
 def _compute_overview(assessments: list[dict[str, Any]]) -> dict[str, Any]:
     severity_totals = {"Critical": 0, "High": 0, "Medium": 0, "Low": 0, "Info": 0}
+    status_totals = {st: 0 for st in APPLICABILITY_STATUSES}
     if not assessments:
         return {
             "total_assessments": 0,
@@ -66,12 +77,16 @@ def _compute_overview(assessments: list[dict[str, Any]]) -> dict[str, Any]:
             "total_services": 0,
             "total_findings": 0,
             "severity_totals": severity_totals,
+            "status_totals": status_totals,
         }
 
     for item in assessments:
         counts = item.get("severity_counts") or {}
         for sev in severity_totals:
             severity_totals[sev] += int(counts.get(sev, 0))
+        st_counts = (item.get("risk_summary") or {}).get("status_counts") or {}
+        for st in status_totals:
+            status_totals[st] += int(st_counts.get(st, 0))
 
     highest_score = max(float(a.get("highest_score", 0.0)) for a in assessments)
     if severity_totals["Critical"] > 0 or highest_score >= 80.0:
@@ -92,6 +107,7 @@ def _compute_overview(assessments: list[dict[str, Any]]) -> dict[str, Any]:
         "total_services": sum(int(a.get("total_services", 0)) for a in assessments),
         "total_findings": sum(int(a.get("total_findings", 0)) for a in assessments),
         "severity_totals": severity_totals,
+        "status_totals": status_totals,
     }
 
 
@@ -132,6 +148,16 @@ def create_app(db_path: Path | str = DEFAULT_DB_PATH):
     )
     app.config["MAX_CONTENT_LENGTH"] = MAX_XML_UPLOAD_BYTES
     store = AssessmentStore(db_path)
+
+    @app.after_request
+    def add_security_headers(response):
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'",
+        )
+        return response
 
     @app.get("/")
     def index():

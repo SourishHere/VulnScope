@@ -1,4 +1,4 @@
-"""CPE 2.3 and version-range matching for CVE intelligence (Milestone 3)."""
+"""CPE 2.3, NVD configuration tree, and version-range matching (Milestone 3+)."""
 
 from __future__ import annotations
 
@@ -6,29 +6,64 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from engine.models import Service
+from engine.models import Service, SoftwareComponent
 from intel.nvd_client import NVDClient
+from scanner.component_extractor import resolve_components
 from scanner.cpe import normalize_cpe
 
 _VERSION_TOKEN_RE = re.compile(r"\d+|[A-Za-z]+")
 _PRERELEASE_TAGS = {"a", "alpha", "b", "beta", "dev", "pre", "rc"}
-_DISTRO_MARKERS = ("ubuntu", "debian", "el7", "el8", "el9", "rhel", "centos", "alpine", "fedora", "suse")
+_DISTRO_MARKERS = (
+    "ubuntu",
+    "debian",
+    "el7",
+    "el8",
+    "el9",
+    "rhel",
+    "centos",
+    "alpine",
+    "fedora",
+    "suse",
+)
+_CPE_EXTRA_ATTRS = (
+    (5, "edition"),
+    (6, "language"),
+    (7, "sw_edition"),
+    (8, "target_sw"),
+    (9, "target_hw"),
+    (10, "other"),
+)
+
+_STATUS_PRECEDENCE = {
+    "Confirmed": 5,
+    "Potential": 4,
+    "Needs Verification": 3,
+    "Unverified": 2,
+    "Unsupported": 1,
+    "Not Applicable": 0,
+}
 
 
 @dataclass
 class CVEMatch:
-    """Matched CVE candidate for a discovered Service."""
+    """Matched CVE candidate attributed to a specific SoftwareComponent."""
 
     cve_id: str
     severity: str
+    cvss_severity: str
     cvss_score: Optional[float]
     vector: Optional[str]
     description: str
     matched_cpe: str
     match_criteria: str
     confidence: str
+    applicability_status: str
+    component: str
+    detected_product: Optional[str]
+    detected_version: Optional[str]
     needs_manual_verification: bool = True
     references: list[str] = field(default_factory=list)
+    evidence_details: dict[str, Any] = field(default_factory=dict)
 
 
 def parse_cpe23(cpe: str) -> Optional[list[str]]:
@@ -67,8 +102,6 @@ def _version_key(version: str) -> list[tuple[int, Any]]:
             key.append((1, int(tok)))
         else:
             lower = tok.lower()
-            # Pre-release tags (rc, beta, alpha) sort before numeric patch/release segments;
-            # post-release patch suffixes like 'p1' sort after the base version (e.g. 9.8p1 > 9.8).
             rank = 0 if lower in _PRERELEASE_TAGS else 2
             key.append((rank, lower))
     return key
@@ -85,7 +118,6 @@ def compare_versions(v1: str, v2: str) -> int:
         if t1 == t2:
             continue
         if t1 is None:
-            # Missing trailing token: pre-release on t2 means v1 > v2; otherwise v1 < v2.
             return 1 if t2[0] == 0 else -1
         if t2 is None:
             return -1 if t1[0] == 0 else 1
@@ -105,33 +137,186 @@ def _is_concrete(value: str) -> bool:
     return value not in ("*", "-", "")
 
 
-def cpe_match_applies(service_cpe: str, match: dict[str, Any]) -> bool:
-    """Return True if a service CPE 2.3 satisfies a vulnerable NVD cpeMatch entry."""
-    if match.get("vulnerable") is not True:
-        return False
+def _describe_version_range(match: dict[str, Any], crit_ver: str, crit_upd: str) -> str:
+    bounds = []
+    if match.get("versionStartIncluding"):
+        bounds.append(f">= {match['versionStartIncluding']}")
+    if match.get("versionStartExcluding"):
+        bounds.append(f"> {match['versionStartExcluding']}")
+    if match.get("versionEndIncluding"):
+        bounds.append(f"<= {match['versionEndIncluding']}")
+    if match.get("versionEndExcluding"):
+        bounds.append(f"< {match['versionEndExcluding']}")
+    if bounds:
+        return " and ".join(bounds)
+    if _is_concrete(crit_ver):
+        return f"== {_combine_version_and_update(crit_ver, crit_upd)}"
+    return "unspecified (wildcard)"
 
-    svc_parts = parse_cpe23(service_cpe)
-    crit_parts = parse_cpe23(match.get("criteria", ""))
-    if svc_parts is None or crit_parts is None:
+
+def _infer_platform_tokens(service: Optional[Service], context: Optional[dict[str, Any]]) -> set[str]:
+    tokens: set[str] = set()
+    parts: list[str] = []
+    if service is not None:
+        if service.extrainfo:
+            parts.append(service.extrainfo)
+        if service.version:
+            parts.append(service.version)
+        for cpe in service.normalized_cpes:
+            parts.append(cpe)
+        if isinstance(service.raw, dict):
+            for pc in service.raw.get("platform_cpes", []) or []:
+                parts.append(str(pc))
+    if isinstance(context, dict):
+        if context.get("platform"):
+            parts.append(str(context["platform"]))
+        for pc in context.get("platform_cpes", []) or []:
+            parts.append(str(pc))
+    text = " ".join(parts).lower()
+    for name in ("ubuntu", "debian", "linux", "rhel", "centos", "alpine", "windows", "macos", "darwin", "freebsd"):
+        if name in text:
+            tokens.add(name)
+    if tokens & {"ubuntu", "debian", "rhel", "centos", "alpine"}:
+        tokens.add("linux")
+    return tokens
+
+
+def _platform_contradicts(required_value: str, platform_tokens: set[str]) -> bool:
+    if not platform_tokens:
         return False
+    req = required_value.lower()
+    is_linux = bool(platform_tokens & {"linux", "ubuntu", "debian", "rhel", "centos", "alpine"})
+    is_windows = "windows" in platform_tokens
+    is_macos = bool(platform_tokens & {"macos", "darwin"})
+    if "windows" in req and (is_linux or is_macos):
+        return True
+    if "linux" in req and (is_windows or is_macos):
+        return True
+    if ("macos" in req or "mac_os" in req) and (is_linux or is_windows):
+        return True
+    if "ubuntu" in req and (is_windows or is_macos or "debian" in platform_tokens):
+        return True
+    return False
+
+
+def evaluate_cpe_match(
+    component_cpe: str,
+    match: dict[str, Any],
+    *,
+    platform_tokens: Optional[set[str]] = None,
+    has_distro_tag: bool = False,
+    allow_non_vulnerable_node: bool = False,
+) -> dict[str, Any]:
+    """Evaluate a single NVD cpeMatch entry against a component CPE 2.3 string."""
+    criteria = match.get("criteria", "")
+    is_vulnerable_flag = match.get("vulnerable")
+    if is_vulnerable_flag is not True and not (allow_non_vulnerable_node and is_vulnerable_flag is False):
+        return {
+            "status": "Not Applicable",
+            "criteria": criteria,
+            "version_range": "",
+            "version_comparison": "Skipped (non-vulnerable CPE entry)",
+            "platform_condition": "N/A",
+            "reason": "NVD cpeMatch is marked vulnerable=false.",
+            "is_exact": False,
+        }
+
+    svc_parts = parse_cpe23(component_cpe)
+    crit_parts = parse_cpe23(criteria)
+    if svc_parts is None or crit_parts is None:
+        return {
+            "status": "Unsupported",
+            "criteria": criteria,
+            "version_range": "",
+            "version_comparison": "Could not parse CPE 2.3",
+            "platform_condition": "Unknown",
+            "reason": "Malformed or unsupported CPE 2.3 criteria syntax.",
+            "is_exact": False,
+        }
 
     svc_part, svc_vendor, svc_product, svc_ver, svc_upd = svc_parts[:5]
     crit_part, crit_vendor, crit_product, crit_ver, crit_upd = crit_parts[:5]
+    range_desc = _describe_version_range(match, crit_ver, crit_upd)
+
+    if not (_is_concrete(crit_vendor) and _is_concrete(crit_product)):
+        return {
+            "status": "Unsupported",
+            "criteria": criteria,
+            "version_range": range_desc,
+            "version_comparison": "Not evaluated",
+            "platform_condition": "Unknown",
+            "reason": "NVD criterion lacks concrete vendor or product.",
+            "is_exact": False,
+        }
 
     if not (_is_concrete(svc_vendor) and _is_concrete(svc_product)):
-        return False
-    if not (_is_concrete(crit_vendor) and _is_concrete(crit_product)):
-        return False
+        return {
+            "status": "Unverified",
+            "criteria": criteria,
+            "version_range": range_desc,
+            "version_comparison": "Not evaluated",
+            "platform_condition": "Unknown",
+            "reason": "Detected component lacks concrete vendor or product.",
+            "is_exact": False,
+        }
 
-    if crit_part != "*" and svc_part != crit_part:
-        return False
+    if crit_part != "*" and svc_part != "*":
+        if svc_part != crit_part:
+            return {
+                "status": "Not Applicable",
+                "criteria": criteria,
+                "version_range": range_desc,
+                "version_comparison": "Part mismatch",
+                "platform_condition": "N/A",
+                "reason": f"CPE part mismatch: component '{svc_part}' != NVD '{crit_part}'.",
+                "is_exact": False,
+            }
+
     if svc_vendor.lower() != crit_vendor.lower() or svc_product.lower() != crit_product.lower():
-        return False
+        return {
+            "status": "Not Applicable",
+            "criteria": criteria,
+            "version_range": range_desc,
+            "version_comparison": "Product mismatch",
+            "platform_condition": "N/A",
+            "reason": f"Component '{svc_vendor}:{svc_product}' does not match '{crit_vendor}:{crit_product}'.",
+            "is_exact": False,
+        }
 
-    if not _is_concrete(svc_ver):
-        return False
+    attr_unverified_reasons: list[str] = []
+    ptokens = platform_tokens or set()
 
-    svc_full_ver = _combine_version_and_update(svc_ver, svc_upd)
+    if crit_part != "*" and svc_part == "*":
+        attr_unverified_reasons.append(f"part='{crit_part}' unverified")
+
+    for idx, attr_name in _CPE_EXTRA_ATTRS:
+        crit_val = crit_parts[idx]
+        svc_val = svc_parts[idx]
+        if not _is_concrete(crit_val):
+            continue
+        if _is_concrete(svc_val):
+            if svc_val.lower() != crit_val.lower():
+                return {
+                    "status": "Not Applicable",
+                    "criteria": criteria,
+                    "version_range": range_desc,
+                    "version_comparison": f"{attr_name} mismatch",
+                    "platform_condition": f"Mismatch on {attr_name}",
+                    "reason": f"CPE {attr_name} mismatch: '{svc_val}' != '{crit_val}'.",
+                    "is_exact": False,
+                }
+        else:
+            if attr_name in ("target_sw", "target_hw", "edition") and _platform_contradicts(crit_val, ptokens):
+                return {
+                    "status": "Not Applicable",
+                    "criteria": criteria,
+                    "version_range": range_desc,
+                    "version_comparison": "Platform mismatch",
+                    "platform_condition": f"Mismatch: requires {attr_name}='{crit_val}'",
+                    "reason": f"Detected platform contradicts required {attr_name} '{crit_val}'.",
+                    "is_exact": False,
+                }
+            attr_unverified_reasons.append(f"{attr_name}='{crit_val}' not verified")
 
     has_bounds = any(
         match.get(k)
@@ -143,56 +328,464 @@ def cpe_match_applies(service_cpe: str, match: dict[str, Any]) -> bool:
         )
     )
 
+    if not _is_concrete(svc_ver):
+        # A non-vulnerable platform/OS CPE (e.g. cpe:2.3:o:vendor:os:-:*) may intentionally have '-' version.
+        if allow_non_vulnerable_node and is_vulnerable_flag is False and not _is_concrete(crit_ver) and not has_bounds:
+            return {
+                "status": "Confirmed",
+                "criteria": criteria,
+                "version_range": "platform match",
+                "version_comparison": "Platform CPE matched",
+                "platform_condition": f"Matched {criteria}",
+                "reason": "Platform CPE satisfies criterion.",
+                "is_exact": True,
+            }
+        return {
+            "status": "Unverified",
+            "criteria": criteria,
+            "version_range": range_desc,
+            "version_comparison": "Component version unknown",
+            "platform_condition": ", ".join(attr_unverified_reasons) or "Not verified",
+            "reason": "Component version is unknown; cannot verify affected version criteria.",
+            "is_exact": False,
+        }
+
+    svc_full_ver = _combine_version_and_update(svc_ver, svc_upd)
+
+    if not _is_concrete(crit_ver) and not has_bounds:
+        if allow_non_vulnerable_node and is_vulnerable_flag is False:
+            return {
+                "status": "Confirmed",
+                "criteria": criteria,
+                "version_range": "platform match",
+                "version_comparison": "Platform CPE matched",
+                "platform_condition": f"Matched {criteria}",
+                "reason": "Platform CPE satisfies criterion.",
+                "is_exact": True,
+            }
+        return {
+            "status": "Unverified",
+            "criteria": criteria,
+            "version_range": "unspecified (wildcard)",
+            "version_comparison": f"Detected {svc_full_ver}, NVD criterion has wildcard version and no bounds",
+            "platform_condition": ", ".join(attr_unverified_reasons) or "Not verified",
+            "reason": "NVD criterion specifies a wildcard CPE without version bounds; cannot confirm vulnerability.",
+            "is_exact": False,
+        }
+
     if _is_concrete(crit_ver) and not has_bounds:
         crit_full_ver = _combine_version_and_update(crit_ver, crit_upd)
-        return compare_versions(svc_full_ver, crit_full_ver) == 0
+        cmp_res = compare_versions(svc_full_ver, crit_full_ver)
+        if cmp_res != 0:
+            return {
+                "status": "Not Applicable",
+                "criteria": criteria,
+                "version_range": range_desc,
+                "version_comparison": f"{svc_full_ver} != {crit_full_ver}",
+                "platform_condition": "N/A",
+                "reason": f"Version {svc_full_ver} does not equal required version {crit_full_ver}.",
+                "is_exact": False,
+            }
 
-    if not has_bounds:
-        return False
+        if attr_unverified_reasons or has_distro_tag:
+            reasons = list(attr_unverified_reasons)
+            if has_distro_tag:
+                reasons.append("distro package backports not verified")
+            return {
+                "status": "Potential",
+                "criteria": criteria,
+                "version_range": range_desc,
+                "version_comparison": f"{svc_full_ver} == {crit_full_ver} (Matched)",
+                "platform_condition": "; ".join(reasons),
+                "reason": f"Exact version matched, but {'; '.join(reasons)}.",
+                "is_exact": True,
+            }
 
+        return {
+            "status": "Confirmed",
+            "criteria": criteria,
+            "version_range": range_desc,
+            "version_comparison": f"{svc_full_ver} == {crit_full_ver} (Matched)",
+            "platform_condition": "Satisfied",
+            "reason": "All CPE attributes and exact version criteria are satisfied.",
+            "is_exact": True,
+        }
+
+    # Range-bounded evaluation
     v_start_inc = match.get("versionStartIncluding")
     v_start_exc = match.get("versionStartExcluding")
     v_end_inc = match.get("versionEndIncluding")
     v_end_exc = match.get("versionEndExcluding")
 
     if v_start_inc and compare_versions(svc_full_ver, v_start_inc) < 0:
-        return False
+        return {
+            "status": "Not Applicable",
+            "criteria": criteria,
+            "version_range": range_desc,
+            "version_comparison": f"{svc_full_ver} < {v_start_inc}",
+            "platform_condition": "N/A",
+            "reason": f"Version {svc_full_ver} is below versionStartIncluding {v_start_inc}.",
+            "is_exact": False,
+        }
     if v_start_exc and compare_versions(svc_full_ver, v_start_exc) <= 0:
-        return False
+        return {
+            "status": "Not Applicable",
+            "criteria": criteria,
+            "version_range": range_desc,
+            "version_comparison": f"{svc_full_ver} <= {v_start_exc}",
+            "platform_condition": "N/A",
+            "reason": f"Version {svc_full_ver} does not exceed versionStartExcluding {v_start_exc}.",
+            "is_exact": False,
+        }
     if v_end_inc and compare_versions(svc_full_ver, v_end_inc) > 0:
-        return False
+        return {
+            "status": "Not Applicable",
+            "criteria": criteria,
+            "version_range": range_desc,
+            "version_comparison": f"{svc_full_ver} > {v_end_inc}",
+            "platform_condition": "N/A",
+            "reason": f"Version {svc_full_ver} exceeds versionEndIncluding {v_end_inc}.",
+            "is_exact": False,
+        }
     if v_end_exc and compare_versions(svc_full_ver, v_end_exc) >= 0:
-        return False
+        return {
+            "status": "Not Applicable",
+            "criteria": criteria,
+            "version_range": range_desc,
+            "version_comparison": f"{svc_full_ver} >= {v_end_exc}",
+            "platform_condition": "N/A",
+            "reason": f"Version {svc_full_ver} is at or above fixed versionEndExcluding {v_end_exc}.",
+            "is_exact": False,
+        }
 
-    return True
+    # Matched within version range.
+    uncertainty_reasons = list(attr_unverified_reasons)
+    if has_distro_tag:
+        uncertainty_reasons.append("distro package backports not verified")
+    if not _is_concrete(crit_ver):
+        uncertainty_reasons.append("matched via banner version within wildcard CPE range")
+
+    if uncertainty_reasons:
+        return {
+            "status": "Potential",
+            "criteria": criteria,
+            "version_range": range_desc,
+            "version_comparison": f"{svc_full_ver} within [{range_desc}] (Matched)",
+            "platform_condition": ", ".join(attr_unverified_reasons) or "Not verified",
+            "reason": f"Version {svc_full_ver} falls in NVD range ({range_desc}); {'; '.join(uncertainty_reasons)}.",
+            "is_exact": False,
+        }
+
+    return {
+        "status": "Confirmed",
+        "criteria": criteria,
+        "version_range": range_desc,
+        "version_comparison": f"{svc_full_ver} within [{range_desc}] (Matched)",
+        "platform_condition": "Satisfied",
+        "reason": f"Version {svc_full_ver} and all CPE criteria match affected range ({range_desc}).",
+        "is_exact": False,
+    }
 
 
-def _service_normalized_cpes(service: Service) -> list[str]:
-    cpes = list(service.normalized_cpes)
-    for raw_cpe in service.cpes:
-        norm = normalize_cpe(raw_cpe)
-        if norm and norm not in cpes:
-            cpes.append(norm)
-    return cpes
+def cpe_match_applies(service_cpe: str, match: dict[str, Any]) -> bool:
+    """Boolean compatibility helper: True if status is Confirmed or Potential."""
+    res = evaluate_cpe_match(service_cpe, match)
+    return res["status"] in ("Confirmed", "Potential")
 
 
-def _assess_confidence(service: Service, match_entry: dict[str, Any]) -> tuple[str, bool]:
-    """Return honest (confidence, needs_manual_verification) for a CPE match."""
-    context_text = " ".join(
-        part for part in (service.version or "", service.extrainfo or "") if part
-    ).lower()
-    has_distro_tag = any(marker in context_text for marker in _DISTRO_MARKERS)
+def _negate_status(status: str) -> str:
+    if status == "Confirmed":
+        return "Not Applicable"
+    if status == "Not Applicable":
+        return "Confirmed"
+    if status == "Unsupported":
+        return "Unsupported"
+    return "Needs Verification"
 
-    crit_parts = parse_cpe23(match_entry.get("criteria", ""))
-    is_exact_version = crit_parts is not None and _is_concrete(crit_parts[3])
 
-    if is_exact_version and not has_distro_tag:
-        return "High", True
-    return "Medium", True
+def _combine_or(results: list[dict[str, Any]]) -> dict[str, Any]:
+    if not results:
+        return {
+            "status": "Not Applicable",
+            "criteria": "",
+            "version_range": "",
+            "version_comparison": "",
+            "platform_condition": "N/A",
+            "config_condition": "OR (empty)",
+            "reason": "No matching OR criteria.",
+            "is_exact": False,
+        }
+    best = max(results, key=lambda r: _STATUS_PRECEDENCE.get(r["status"], 0))
+    return dict(best)
+
+
+def _combine_and(results: list[dict[str, Any]]) -> dict[str, Any]:
+    if not results:
+        return {
+            "status": "Unsupported",
+            "criteria": "",
+            "version_range": "",
+            "version_comparison": "",
+            "platform_condition": "Unknown",
+            "config_condition": "AND (empty)",
+            "reason": "Empty AND configuration node cannot be evaluated.",
+            "is_exact": False,
+        }
+
+    statuses = [r["status"] for r in results]
+    if "Not Applicable" in statuses:
+        na = next(r for r in results if r["status"] == "Not Applicable")
+        return {
+            **na,
+            "config_condition": "AND (condition not satisfied)",
+        }
+    if "Unsupported" in statuses:
+        uns = next(r for r in results if r["status"] == "Unsupported")
+        return {
+            **uns,
+            "config_condition": "AND (unsupported condition)",
+        }
+    if all(s == "Confirmed" for s in statuses):
+        primary = results[0]
+        return {
+            **primary,
+            "status": "Confirmed",
+            "config_condition": "AND (all conditions satisfied)",
+        }
+
+    # At least one node matched (Potential/Confirmed) and another is Unverified/Potential.
+    primary = next((r for r in results if r.get("criteria")), results[0])
+    reasons = [r["reason"] for r in results if r.get("reason")]
+    platform_notes = [r["platform_condition"] for r in results if r.get("platform_condition") not in ("N/A", "Satisfied", "")]
+    return {
+        **primary,
+        "status": "Unverified" if all(s == "Unverified" for s in statuses) else "Potential",
+        "platform_condition": "; ".join(platform_notes) or "Platform condition not verified",
+        "config_condition": "AND (partial / unverified platform condition)",
+        "reason": "; ".join(reasons),
+    }
+
+
+def _evaluate_platform_entry(
+    match: dict[str, Any],
+    platform_cpes: list[str],
+    platform_tokens: set[str],
+) -> dict[str, Any]:
+    criteria = match.get("criteria", "")
+    crit_parts = parse_cpe23(criteria)
+    if crit_parts is None:
+        return {
+            "status": "Unsupported",
+            "criteria": criteria,
+            "version_range": "",
+            "version_comparison": "Malformed platform CPE",
+            "platform_condition": "Unsupported",
+            "reason": f"Unsupported platform criterion '{criteria}'.",
+            "is_exact": False,
+        }
+
+    if platform_cpes:
+        evals = [
+            evaluate_cpe_match(
+                pc,
+                match,
+                platform_tokens=platform_tokens,
+                allow_non_vulnerable_node=True,
+            )
+            for pc in platform_cpes
+        ]
+        return _combine_or(evals)
+
+    # No OS/hardware CPE in scan data: check for clear OS contradiction from banner hints.
+    crit_vendor = crit_parts[1].lower()
+    crit_product = crit_parts[2].lower()
+    if _platform_contradicts(f"{crit_vendor} {crit_product}", platform_tokens):
+        return {
+            "status": "Not Applicable",
+            "criteria": criteria,
+            "version_range": "",
+            "version_comparison": "Platform mismatch",
+            "platform_condition": f"Mismatch with required {criteria}",
+            "reason": f"Detected OS/platform contradicts required platform '{criteria}'.",
+            "is_exact": False,
+        }
+
+    return {
+        "status": "Potential",
+        "criteria": criteria,
+        "version_range": "",
+        "version_comparison": "Platform not present in scan",
+        "platform_condition": f"Requires {criteria} (not verified)",
+        "reason": f"Additional platform condition '{criteria}' could not be verified from scan.",
+        "is_exact": False,
+    }
+
+
+def _evaluate_node(
+    node: dict[str, Any],
+    component_cpe: str,
+    *,
+    platform_cpes: list[str],
+    platform_tokens: set[str],
+    has_distro_tag: bool,
+) -> dict[str, Any]:
+    operator = (node.get("operator") or "OR").upper()
+    if operator not in ("OR", "AND"):
+        return {
+            "status": "Unsupported",
+            "criteria": "",
+            "version_range": "",
+            "version_comparison": "",
+            "platform_condition": "Unknown",
+            "config_condition": f"Unsupported operator '{operator}'",
+            "reason": f"NVD node operator '{operator}' is not supported.",
+            "is_exact": False,
+        }
+
+    child_results: list[dict[str, Any]] = []
+    for item in node.get("cpeMatch", []):
+        if item.get("vulnerable") is False:
+            child_results.append(
+                _evaluate_platform_entry(item, platform_cpes, platform_tokens)
+            )
+        else:
+            child_results.append(
+                evaluate_cpe_match(
+                    component_cpe,
+                    item,
+                    platform_tokens=platform_tokens,
+                    has_distro_tag=has_distro_tag,
+                )
+            )
+
+    for subnode in node.get("nodes", []):
+        child_results.append(
+            _evaluate_node(
+                subnode,
+                component_cpe,
+                platform_cpes=platform_cpes,
+                platform_tokens=platform_tokens,
+                has_distro_tag=has_distro_tag,
+            )
+        )
+
+    combined = _combine_and(child_results) if operator == "AND" else _combine_or(child_results)
+    combined.setdefault("config_condition", f"{operator} node")
+
+    if node.get("negate"):
+        combined["status"] = _negate_status(combined["status"])
+        combined["config_condition"] = f"NOT ({combined['config_condition']})"
+        combined["reason"] = f"Negated criterion: {combined['reason']}"
+
+    return combined
+
+
+def evaluate_nvd_configurations(
+    record: dict[str, Any],
+    component_cpe: str,
+    *,
+    platform_cpes: Optional[list[str]] = None,
+    platform_tokens: Optional[set[str]] = None,
+    has_distro_tag: bool = False,
+) -> dict[str, Any]:
+    """Evaluate a CVE record's NVD configurations (or fallback cpe_matches) against component_cpe."""
+    p_cpes = list(platform_cpes or [])
+    p_tokens = set(platform_tokens or set())
+
+    configs = record.get("configurations")
+    if configs:
+        cfg_results: list[dict[str, Any]] = []
+        for cfg in configs:
+            if not isinstance(cfg, dict):
+                cfg_results.append(
+                    {
+                        "status": "Unsupported",
+                        "criteria": "",
+                        "version_range": "",
+                        "version_comparison": "",
+                        "platform_condition": "Unknown",
+                        "config_condition": "Malformed configuration entry",
+                        "reason": "Unsupported NVD configuration entry.",
+                        "is_exact": False,
+                    }
+                )
+                continue
+
+            nodes = cfg.get("nodes", [])
+            cfg_op = (cfg.get("operator") or ("OR" if len(nodes) <= 1 else "AND")).upper()
+            if cfg_op not in ("OR", "AND"):
+                cfg_results.append(
+                    {
+                        "status": "Unsupported",
+                        "criteria": "",
+                        "version_range": "",
+                        "version_comparison": "",
+                        "platform_condition": "Unknown",
+                        "config_condition": f"Unsupported operator '{cfg_op}'",
+                        "reason": f"NVD configuration operator '{cfg_op}' is not supported.",
+                        "is_exact": False,
+                    }
+                )
+                continue
+
+            node_results = [
+                _evaluate_node(
+                    n,
+                    component_cpe,
+                    platform_cpes=p_cpes,
+                    platform_tokens=p_tokens,
+                    has_distro_tag=has_distro_tag,
+                )
+                for n in nodes
+            ]
+            combined = _combine_and(node_results) if cfg_op == "AND" else _combine_or(node_results)
+            if cfg.get("negate"):
+                combined["status"] = _negate_status(combined["status"])
+                combined["config_condition"] = f"NOT ({combined.get('config_condition', cfg_op)})"
+            cfg_results.append(combined)
+        return _combine_or(cfg_results)
+
+    flat_matches = record.get("cpe_matches", [])
+    if not flat_matches:
+        return {
+            "status": "Unsupported",
+            "criteria": "",
+            "version_range": "",
+            "version_comparison": "",
+            "platform_condition": "Unknown",
+            "config_condition": "No NVD CPE criteria provided",
+            "reason": "CVE record contains no evaluable NVD CPE criteria.",
+            "is_exact": False,
+        }
+
+    evals = [
+        evaluate_cpe_match(
+            component_cpe,
+            m,
+            platform_tokens=p_tokens,
+            has_distro_tag=has_distro_tag,
+        )
+        for m in flat_matches
+    ]
+    best = _combine_or(evals)
+    best.setdefault("config_condition", "Flat cpeMatch OR")
+    return best
+
+
+def _confidence_for_status(status: str, is_exact: bool, has_distro_tag: bool) -> tuple[str, bool]:
+    if status == "Confirmed":
+        return "High", False
+    if status == "Potential":
+        return ("Medium" if (is_exact or not has_distro_tag) else "Medium"), True
+    if status == "Needs Verification":
+        return "Medium", True
+    if status in ("Unverified", "Unsupported"):
+        return "Low", True
+    return "Low", False
 
 
 class CVEMatcher:
-    """Matches Service CPEs against local CVE records and optional NVD API queries."""
+    """Matches identified SoftwareComponents against local CVE records or NVD API 2.0."""
 
     def __init__(
         self,
@@ -217,44 +810,153 @@ class CVEMatcher:
                 self._seen_cve_ids.add(cid)
                 self.records.append(rec)
 
-    def match_service(self, service: Service) -> list[CVEMatch]:
-        """Return deduplicated CVEMatch items for all normalized CPEs on service."""
-        service_cpes = _service_normalized_cpes(service)
-        if not service_cpes:
+    def evaluate_component(
+        self,
+        component: SoftwareComponent,
+        record: dict[str, Any],
+        *,
+        service: Optional[Service] = None,
+        context: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Evaluate a single CVE record against a specific SoftwareComponent."""
+        if not component.cpe:
+            return {
+                "status": "Unverified",
+                "criteria": "",
+                "version_range": "",
+                "version_comparison": "No CPE available",
+                "platform_condition": "Not verified",
+                "config_condition": "Skipped (missing component CPE)",
+                "reason": f"Component '{component.name}' has no verified CPE; cannot attribute CVEs.",
+                "is_exact": False,
+            }
+
+        platform_tokens = _infer_platform_tokens(service, context)
+        platform_cpes = [
+            c
+            for c in (
+                (service.normalized_cpes if service else [])
+                + (list(context.get("platform_cpes", [])) if isinstance(context, dict) else [])
+            )
+            if c.startswith(("cpe:2.3:o:", "cpe:2.3:h:"))
+        ]
+        ctx_text = " ".join(
+            p for p in (
+                component.version or "",
+                service.version if service else "",
+                service.extrainfo if service else "",
+            )
+            if p
+        ).lower()
+        has_distro_tag = any(marker in ctx_text for marker in _DISTRO_MARKERS)
+
+        return evaluate_nvd_configurations(
+            record,
+            component.cpe,
+            platform_cpes=platform_cpes,
+            platform_tokens=platform_tokens,
+            has_distro_tag=has_distro_tag,
+        )
+
+    def match_service(
+        self,
+        service: Service,
+        context: Optional[dict[str, Any]] = None,
+        include_unverified: bool = True,
+    ) -> list[CVEMatch]:
+        """Return deduplicated CVEMatch items attributed strictly to matching components."""
+        components = resolve_components(service, context=context)
+        cped_components = [c for c in components if c.cpe]
+        if not cped_components:
             return []
 
-        for cpe23 in service_cpes:
-            parts = parse_cpe23(cpe23)
+        for comp in cped_components:
+            parts = parse_cpe23(comp.cpe or "")
             if parts and _is_concrete(parts[3]):
-                self._ensure_nvd_records_for_cpe(cpe23)
+                self._ensure_nvd_records_for_cpe(comp.cpe)
 
         matches: list[CVEMatch] = []
-        seen_ids: set[str] = set()
+        seen_pairs: set[tuple[str, str]] = set()
 
-        for cpe23 in service_cpes:
+        for comp in cped_components:
+            comp_cpe = comp.cpe or ""
+            ctx_text = " ".join(
+                p for p in (comp.version or "", service.version or "", service.extrainfo or "") if p
+            ).lower()
+            has_distro_tag = any(marker in ctx_text for marker in _DISTRO_MARKERS)
+
             for record in self.records:
                 cve_id = record.get("id")
-                if not cve_id or cve_id in seen_ids:
+                if not cve_id or (cve_id, comp.name) in seen_pairs:
                     continue
-                for cpe_entry in record.get("cpe_matches", []):
-                    if cpe_match_applies(cpe23, cpe_entry):
-                        confidence, needs_verify = _assess_confidence(service, cpe_entry)
-                        matches.append(
-                            CVEMatch(
-                                cve_id=cve_id,
-                                severity=record.get("severity", "Info"),
-                                cvss_score=record.get("cvss_score"),
-                                vector=record.get("vector"),
-                                description=record.get("description", ""),
-                                matched_cpe=cpe23,
-                                match_criteria=cpe_entry.get("criteria", ""),
-                                confidence=confidence,
-                                needs_manual_verification=needs_verify,
-                                references=list(record.get("references", [])),
-                            )
-                        )
-                        seen_ids.add(cve_id)
-                        break
 
-        matches.sort(key=lambda m: (m.cvss_score is not None, m.cvss_score or -1.0), reverse=True)
+                eval_res = self.evaluate_component(
+                    comp,
+                    record,
+                    service=service,
+                    context=context,
+                )
+                status = eval_res["status"]
+
+                if status == "Not Applicable":
+                    continue
+                if status in ("Unverified", "Unsupported") and not include_unverified:
+                    continue
+                # Avoid attaching completely unrelated Unverified records when even product didn't match.
+                if status == "Unverified" and eval_res.get("version_comparison") == "Product mismatch":
+                    continue
+
+                confidence, needs_verify = _confidence_for_status(
+                    status,
+                    bool(eval_res.get("is_exact")),
+                    has_distro_tag,
+                )
+
+                evidence_details = {
+                    "component": comp.name,
+                    "component_role": comp.role,
+                    "detected_product": comp.product,
+                    "detected_version": comp.version,
+                    "matched_cpe": comp_cpe,
+                    "nvd_criterion": eval_res.get("criteria", ""),
+                    "version_range": eval_res.get("version_range", ""),
+                    "version_comparison": eval_res.get("version_comparison", ""),
+                    "platform_condition": eval_res.get("platform_condition", ""),
+                    "configuration_condition": eval_res.get("config_condition", ""),
+                    "applicability_status": status,
+                    "evidence_complete": status == "Confirmed",
+                    "verification_required": needs_verify,
+                    "reason": eval_res.get("reason", ""),
+                }
+
+                matches.append(
+                    CVEMatch(
+                        cve_id=cve_id,
+                        severity=record.get("severity", "Info"),
+                        cvss_severity=record.get("cvss_severity") or record.get("severity", "Unknown"),
+                        cvss_score=record.get("cvss_score"),
+                        vector=record.get("vector"),
+                        description=record.get("description", ""),
+                        matched_cpe=comp_cpe,
+                        match_criteria=eval_res.get("criteria", ""),
+                        confidence=confidence,
+                        applicability_status=status,
+                        component=comp.name,
+                        detected_product=comp.product,
+                        detected_version=comp.version,
+                        needs_manual_verification=needs_verify,
+                        references=list(record.get("references", [])),
+                        evidence_details=evidence_details,
+                    )
+                )
+                seen_pairs.add((cve_id, comp.name))
+
+        matches.sort(
+            key=lambda m: (
+                _STATUS_PRECEDENCE.get(m.applicability_status, 0),
+                m.cvss_score is not None,
+                m.cvss_score or -1.0,
+            ),
+            reverse=True,
+        )
         return matches

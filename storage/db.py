@@ -1,4 +1,4 @@
-"""SQLite storage layer for VulnScope assessment history (Milestone 6)."""
+"""SQLite storage layer for VulnScope assessment history (Milestone 6+)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from engine.models import Finding, Service
+from engine.models import Finding, Service, SoftwareComponent
+from scanner.component_extractor import extract_service_components
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "vulnscope.db"
 
@@ -39,6 +40,8 @@ CREATE TABLE IF NOT EXISTS services (
     extrainfo TEXT,
     cpes_json TEXT NOT NULL,
     normalized_cpes_json TEXT NOT NULL,
+    components_json TEXT NOT NULL DEFAULT '[]',
+    product_identification TEXT NOT NULL DEFAULT 'Identified',
     FOREIGN KEY (assessment_id) REFERENCES assessments(id) ON DELETE CASCADE
 );
 
@@ -61,9 +64,33 @@ CREATE TABLE IF NOT EXISTS findings (
     description TEXT NOT NULL,
     recommendation TEXT NOT NULL,
     risk_factors_json TEXT NOT NULL,
+    component TEXT,
+    detected_product TEXT,
+    detected_version TEXT,
+    matched_cpe TEXT,
+    applicability_status TEXT NOT NULL DEFAULT 'Confirmed',
+    cvss_severity TEXT,
+    risk_level TEXT,
+    evidence_details_json TEXT NOT NULL DEFAULT '{}',
     FOREIGN KEY (assessment_id) REFERENCES assessments(id) ON DELETE CASCADE
 );
 """
+
+_SERVICE_MIGRATIONS = {
+    "components_json": "TEXT NOT NULL DEFAULT '[]'",
+    "product_identification": "TEXT NOT NULL DEFAULT 'Identified'",
+}
+
+_FINDING_MIGRATIONS = {
+    "component": "TEXT",
+    "detected_product": "TEXT",
+    "detected_version": "TEXT",
+    "matched_cpe": "TEXT",
+    "applicability_status": "TEXT NOT NULL DEFAULT 'Confirmed'",
+    "cvss_severity": "TEXT",
+    "risk_level": "TEXT",
+    "evidence_details_json": "TEXT NOT NULL DEFAULT '{}'",
+}
 
 
 class AssessmentStore:
@@ -81,9 +108,17 @@ class AssessmentStore:
         conn.execute("PRAGMA foreign_keys = ON;")
         return conn
 
+    def _ensure_columns(self, conn: sqlite3.Connection, table: str, migrations: dict[str, str]) -> None:
+        existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        for col, col_def in migrations.items():
+            if col not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_def}")
+
     def _init_schema(self) -> None:
         with self._connect() as conn:
             conn.executescript(_SCHEMA_SQL)
+            self._ensure_columns(conn, "services", _SERVICE_MIGRATIONS)
+            self._ensure_columns(conn, "findings", _FINDING_MIGRATIONS)
 
     def save_assessment(
         self,
@@ -118,14 +153,13 @@ class AssessmentStore:
             )
             assessment_id = int(cur.lastrowid)
 
-            conn.executemany(
-                """
-                INSERT INTO services (
-                    assessment_id, host, port, protocol, state, name,
-                    product, version, extrainfo, cpes_json, normalized_cpes_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                [
+            service_rows = []
+            for svc in services:
+                comps = svc.components
+                prod_id = svc.product_identification
+                if not comps:
+                    comps, prod_id = extract_service_components(svc)
+                service_rows.append(
                     (
                         assessment_id,
                         svc.raw.get("host") if isinstance(svc.raw, dict) else None,
@@ -138,9 +172,20 @@ class AssessmentStore:
                         svc.extrainfo,
                         json.dumps(svc.cpes),
                         json.dumps(svc.normalized_cpes),
+                        json.dumps([c.to_dict() for c in comps]),
+                        prod_id,
                     )
-                    for svc in services
-                ],
+                )
+
+            conn.executemany(
+                """
+                INSERT INTO services (
+                    assessment_id, host, port, protocol, state, name,
+                    product, version, extrainfo, cpes_json, normalized_cpes_json,
+                    components_json, product_identification
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                service_rows,
             )
 
             conn.executemany(
@@ -149,8 +194,10 @@ class AssessmentStore:
                     assessment_id, host, port, rule_id, title, category,
                     severity, confidence, cve, cvss_score, risk_score, priority,
                     needs_manual_verification, evidence, description, recommendation,
-                    risk_factors_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    risk_factors_json, component, detected_product, detected_version,
+                    matched_cpe, applicability_status, cvss_severity, risk_level,
+                    evidence_details_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
@@ -171,6 +218,14 @@ class AssessmentStore:
                         f.description,
                         f.recommendation,
                         json.dumps(f.risk_factors),
+                        f.component,
+                        f.detected_product,
+                        f.detected_version,
+                        f.matched_cpe,
+                        f.applicability_status,
+                        f.cvss_severity,
+                        f.risk_level,
+                        json.dumps(f.evidence_details),
                     )
                     for f in findings
                 ],
@@ -230,7 +285,8 @@ class AssessmentStore:
             svc_rows = conn.execute(
                 """
                 SELECT host, port, protocol, state, name, product, version,
-                       extrainfo, cpes_json, normalized_cpes_json
+                       extrainfo, cpes_json, normalized_cpes_json,
+                       components_json, product_identification
                 FROM services
                 WHERE assessment_id = ?
                 ORDER BY id ASC
@@ -243,7 +299,9 @@ class AssessmentStore:
                 SELECT host, port, rule_id, title, category, severity, confidence,
                        cve, cvss_score, risk_score, priority,
                        needs_manual_verification, evidence, description,
-                       recommendation, risk_factors_json
+                       recommendation, risk_factors_json,
+                       component, detected_product, detected_version, matched_cpe,
+                       applicability_status, cvss_severity, risk_level, evidence_details_json
                 FROM findings
                 WHERE assessment_id = ?
                 ORDER BY COALESCE(risk_score, -1) DESC, id ASC
@@ -251,8 +309,11 @@ class AssessmentStore:
                 (assessment_id,),
             ).fetchall()
 
-        services = [
-            Service(
+        services: list[Service] = []
+        for s in svc_rows:
+            raw_comps = json.loads(s["components_json"] or "[]")
+            comps = [SoftwareComponent(**c) for c in raw_comps] if raw_comps else []
+            svc = Service(
                 name=s["name"],
                 port=s["port"],
                 state=s["state"],
@@ -265,9 +326,12 @@ class AssessmentStore:
                 },
                 cpes=json.loads(s["cpes_json"]),
                 normalized_cpes=json.loads(s["normalized_cpes_json"]),
+                components=comps,
+                product_identification=s["product_identification"] or "Identified",
             )
-            for s in svc_rows
-        ]
+            if not svc.components:
+                svc.components, svc.product_identification = extract_service_components(svc)
+            services.append(svc)
 
         findings = [
             Finding(
@@ -287,6 +351,16 @@ class AssessmentStore:
                 risk_score=f["risk_score"],
                 priority=f["priority"],
                 risk_factors=json.loads(f["risk_factors_json"]),
+                component=f["component"],
+                detected_product=f["detected_product"],
+                detected_version=f["detected_version"],
+                matched_cpe=f["matched_cpe"],
+                applicability_status=f["applicability_status"] or (
+                    "Needs Verification" if f["needs_manual_verification"] else "Confirmed"
+                ),
+                cvss_severity=f["cvss_severity"],
+                risk_level=f["risk_level"],
+                evidence_details=json.loads(f["evidence_details_json"] or "{}"),
             )
             for f in finding_rows
         ]

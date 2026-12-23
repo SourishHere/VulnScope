@@ -13,7 +13,12 @@ from engine.assessment_engine import AssessmentEngine
 from engine.models import Service
 from intel.cve_matcher import CVEMatcher
 from intel.nvd_client import NVDClient, NVDError, load_cve_catalog
-from reports.report_generator import write_csv_report, write_html_report, write_markdown_report
+from reports.report_generator import (
+    build_json_report_payload,
+    write_csv_report,
+    write_html_report,
+    write_markdown_report,
+)
 from scanner.http_inspector import inspect_http_service
 from scanner.nmap_scanner import (
     DEFAULT_TIMEOUT,
@@ -56,30 +61,13 @@ def _write_json_report(
     severity_counts: dict,
     risk_meta: dict,
 ) -> None:
-    payload = {
-        "target": target_label,
-        "services": [
-            {
-                "name": s.name,
-                "port": s.port,
-                "state": s.state,
-                "product": s.product,
-                "version": s.version,
-                "extrainfo": s.extrainfo,
-                "host": s.raw.get("host") if isinstance(s.raw, dict) else None,
-                "protocol": s.raw.get("protocol") if isinstance(s.raw, dict) else None,
-                "cpes": s.cpes,
-                "normalized_cpes": s.normalized_cpes,
-            }
-            for s in services
-        ],
-        "summary": {
-            "severity_counts": severity_counts,
-            "risk": risk_meta,
-            "total_findings": len(findings),
-        },
-        "findings": [f.to_dict() for f in findings],
-    }
+    payload = build_json_report_payload(
+        target_label,
+        services,
+        findings,
+        severity_counts,
+        risk_meta,
+    )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
@@ -130,6 +118,9 @@ def _render_findings_and_reports(
             print(f"\n[{f.severity}] {f.title} (rule {f.rule_id})")
             if f.host:
                 print(f"  Host       : {f.host}")
+            if f.component:
+                print(f"  Component  : {f.component}")
+            print(f"  Status     : {f.applicability_status}")
             if f.risk_score is not None and f.priority:
                 print(f"  Risk       : {f.risk_score}/100 [{f.priority}]")
             print(f"  Confidence : {f.confidence}")
@@ -137,15 +128,25 @@ def _render_findings_and_reports(
             if f.cve:
                 print(f"  CVE        : {f.cve}")
             if f.cvss_score is not None:
-                print(f"  CVSS       : {f.cvss_score}")
+                cvss_sev = f.cvss_severity or f.severity
+                print(f"  CVSS       : {f.cvss_score} ({cvss_sev})")
             print(f"  Evidence   : {f.evidence}")
             if f.needs_manual_verification:
                 print("  Note       : requires manual verification")
             print(f"  Fix        : {f.recommendation}")
 
+    status_counts = risk_meta.get("status_counts", {})
     print(
         f"\nSummary: {counts['Critical']} Critical, {counts['High']} High, "
         f"{counts['Medium']} Medium, {counts['Low']} Low, {counts['Info']} Info"
+    )
+    print(
+        "Applicability: "
+        f"{status_counts.get('Confirmed', 0)} Confirmed, "
+        f"{status_counts.get('Potential', 0)} Potential, "
+        f"{status_counts.get('Needs Verification', 0)} Needs Verification, "
+        f"{status_counts.get('Unverified', 0)} Unverified, "
+        f"{status_counts.get('Unsupported', 0)} Unsupported"
     )
     print(
         "Actionability: "

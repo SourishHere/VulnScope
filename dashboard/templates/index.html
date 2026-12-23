@@ -5,7 +5,7 @@
   <div>
     <p class="eyebrow">SECURITY OPERATIONS OVERVIEW</p>
     <h1>Vulnerability Assessments</h1>
-    <p class="muted">Inspect Nmap service inventories, NVD CVE matches, risk scores, and exportable reports.</p>
+    <p class="muted">Inspect Nmap service inventories, component-attributed CVE matches, applicability status, and exportable reports.</p>
   </div>
 </section>
 
@@ -26,22 +26,22 @@
     <div class="value">{{ overview.highest_score }}<span class="unit">/100</span></div>
     <div class="sub">Overall: <span class="pill sev-{{ overview.overall_risk|lower }}">{{ overview.overall_risk }}</span></div>
   </div>
-  <div class="card card-accent-cyan">
-    <div class="label">Open Services</div>
-    <div class="value">{{ overview.total_services }}</div>
-    <div class="sub">Across all targets</div>
+  <div class="card card-accent-green">
+    <div class="label">Confirmed Findings</div>
+    <div class="value">{{ overview.status_totals.get('Confirmed', 0) }}</div>
+    <div class="sub">Verified evidence</div>
   </div>
   <div class="card card-accent-amber">
-    <div class="label">Total Findings</div>
-    <div class="value">{{ overview.total_findings }}</div>
-    <div class="sub">{{ overview.severity_totals.Critical }} Critical &middot; {{ overview.severity_totals.High }} High</div>
+    <div class="label">Potential / Verify</div>
+    <div class="value">{{ overview.status_totals.get('Potential', 0) + overview.status_totals.get('Needs Verification', 0) }}</div>
+    <div class="sub">{{ overview.status_totals.get('Unverified', 0) }} unverified &middot; {{ overview.status_totals.get('Unsupported', 0) }} unsupported</div>
   </div>
 </section>
 
 {% if overview.total_findings > 0 %}
 <section class="panel distribution-panel">
   <div class="row-between">
-    <span class="dist-title">Findings Distribution Across Assessments</span>
+    <span class="dist-title">Findings Severity Distribution (Unverified matches are not automatically confirmed)</span>
     <span class="dist-legend">
       <span class="leg"><i class="dot sev-critical"></i> Critical ({{ overview.severity_totals.Critical }})</span>
       <span class="leg"><i class="dot sev-high"></i> High ({{ overview.severity_totals.High }})</span>
@@ -67,7 +67,7 @@
       <h2>Import Nmap XML</h2>
       <span class="tag">Offline `-oX`</span>
     </div>
-    <p class="muted small">Upload an Nmap XML scan file to extract open services, normalise CPEs, score risks, and store the assessment.</p>
+    <p class="muted small">Upload an Nmap XML scan file to extract open services, separate app/runtime components, and score risks.</p>
     <form method="post" action="{{ url_for('upload_xml_assessment') }}" enctype="multipart/form-data" class="form-stack">
       <label class="file-drop">
         <input type="file" name="xml_file" accept=".xml,text/xml,application/xml" required>
@@ -109,7 +109,7 @@
           <th>ID</th>
           <th>Target</th>
           <th>Mode</th>
-          <th>Overall Risk</th>
+          <th>VulnScope Risk</th>
           <th>Risk Score</th>
           <th>Breakdown</th>
           <th>Services</th>

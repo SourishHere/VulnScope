@@ -1,4 +1,4 @@
-"""CVE matching assessment rules (Milestone 3)."""
+"""CVE matching assessment rules with component attribution and evidence (Milestone 3+)."""
 
 from engine.models import Finding, Service
 from intel.nvd_client import NVDError
@@ -23,7 +23,7 @@ def register_cve_rules(rm):
             return []
 
         try:
-            matches = matcher.match_service(svc)
+            matches = matcher.match_service(svc, context=ctx)
         except NVDError as exc:
             if isinstance(ctx, dict):
                 ctx.setdefault("nvd_errors", []).append(str(exc))
@@ -31,22 +31,39 @@ def register_cve_rules(rm):
 
         findings = []
         host = _service_host(svc)
-        service_label = " ".join(
+        service_context = " ".join(
             part for part in (svc.product or svc.name or "service", svc.version) if part
         )
 
         for match in matches:
-            evidence_parts = [f"Matched CPE {match.matched_cpe}"]
+            comp_label = match.component
+            if match.detected_version:
+                comp_label = f"{match.component} {match.detected_version}"
+
+            # Keep component attribution strictly accurate (e.g. Python runtime, not Werkzeug).
+            if match.evidence_details.get("component_role") == "runtime" and svc.product:
+                title = f"{match.cve_id} affecting {comp_label} (detected with {svc.product})"
+            else:
+                title = f"{match.cve_id} affecting {comp_label or service_context}"
+
+            details = match.evidence_details
+            evidence_parts = [
+                f"Component: {match.component}",
+                f"Applicability: {match.applicability_status}",
+                f"Matched CPE: {match.matched_cpe}",
+            ]
+            if details.get("version_range"):
+                evidence_parts.append(f"Version range: {details['version_range']}")
             if match.cvss_score is not None:
-                cvss_info = f"CVSS {match.cvss_score}"
+                cvss_info = f"CVSS {match.cvss_score} ({match.cvss_severity})"
                 if match.vector:
-                    cvss_info += f" ({match.vector})"
+                    cvss_info += f" [{match.vector}]"
                 evidence_parts.append(cvss_info)
-            if match.match_criteria:
-                evidence_parts.append(f"NVD criteria {match.match_criteria}")
+            if details.get("reason"):
+                evidence_parts.append(f"Reason: {details['reason']}")
 
             recommendation = (
-                "Verify exact package version and vendor security advisories; "
+                "Verify exact package version, build flags, and vendor security advisories; "
                 "upgrade or apply security patches if affected."
             )
             if match.references:
@@ -54,7 +71,7 @@ def register_cve_rules(rm):
 
             findings.append(
                 Finding(
-                    title=f"{match.cve_id} affecting {service_label}",
+                    title=title,
                     category="Known Vulnerability (CVE)",
                     severity=match.severity,
                     confidence=match.confidence,
@@ -66,6 +83,13 @@ def register_cve_rules(rm):
                     needs_manual_verification=match.needs_manual_verification,
                     host=host,
                     cvss_score=match.cvss_score,
+                    component=match.component,
+                    detected_product=match.detected_product,
+                    detected_version=match.detected_version,
+                    matched_cpe=match.matched_cpe,
+                    applicability_status=match.applicability_status,
+                    cvss_severity=match.cvss_severity,
+                    evidence_details=details,
                 )
             )
         return findings
